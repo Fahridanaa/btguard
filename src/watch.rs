@@ -57,6 +57,7 @@ pub fn watch() -> Result<()> {
     drop(sender);
 
     let mut observer = Observer::new(&store);
+    observer.restore_pending()?;
     let result = run_loop(&mut observer, &mut sources, receiver);
     sources.stop();
     result
@@ -796,6 +797,7 @@ struct RecentCardRow {
 
 #[derive(Debug, Clone)]
 struct Pending {
+    store_id: i64,
     card_id: u64,
     at_unix: i64,
     deadline: i64,
@@ -832,6 +834,9 @@ pub struct Observer<'a> {
     /// Profile and codec rows that a later event can still fold into.
     profile_rows: Vec<RecentCardRow>,
     codec_rows: Vec<RecentCardRow>,
+    /// Cards with a pending episode restored from a previous watcher. The
+    /// first snapshot must not start a second episode for them.
+    restored: HashSet<u64>,
     initialized: bool,
 }
 
@@ -852,8 +857,26 @@ impl<'a> Observer<'a> {
             last_codecs: HashMap::new(),
             profile_rows: Vec::new(),
             codec_rows: Vec::new(),
+            restored: HashSet::new(),
             initialized: false,
         }
+    }
+
+    /// Reload the pending episodes that a previous watcher saved before its
+    /// journal cursor advanced.
+    pub fn restore_pending(&mut self) -> Result<()> {
+        for row in self.store.load_pending()? {
+            self.restored.insert(row.card_id);
+            self.pending.push(Pending {
+                store_id: row.id,
+                card_id: row.card_id,
+                at_unix: row.incident.at_unix,
+                deadline: row.deadline,
+                incident: row.incident,
+                from_journal: row.from_journal,
+            });
+        }
+        Ok(())
     }
 
     /// Apply one array from `pw-dump --monitor`.
@@ -862,6 +885,7 @@ impl<'a> Observer<'a> {
     /// of the watcher only sets the baseline. A later snapshot reconciles the
     /// graph, so a PipeWire restart is handled without a stale card.
     pub fn on_monitor(&mut self, objects: &[Value], at_unix: i64, full: bool) -> Result<()> {
+        let baseline = !self.initialized;
         let before = self.card_states();
         let before_sink = self.default_sink.clone();
         let before_volumes = self.volumes.clone();
@@ -891,14 +915,18 @@ impl<'a> Observer<'a> {
             }
         }
         for card in off_cards {
-            self.start_off_pending(&card, at_unix);
+            // A restored off episode already covers the card that is still
+            // off in the first snapshot.
+            if baseline && self.restored.contains(&card.id) {
+                continue;
+            }
+            self.start_off_pending(&card, at_unix)?;
         }
         for id in off_ended {
-            self.cancel_pending(id, at_unix);
+            self.cancel_pending(id, at_unix)?;
         }
 
         let after = self.card_states();
-        let baseline = !self.initialized;
 
         self.compare_cards(&before, &after, at_unix, baseline)?;
         self.compare_streams(&before_volumes, at_unix, baseline)?;
@@ -906,6 +934,7 @@ impl<'a> Observer<'a> {
 
         if baseline {
             self.initialized = true;
+            self.restored.clear();
             let cards: Vec<&str> = self.cards.values().map(|card| card.name.as_str()).collect();
             let streams = self
                 .nodes
@@ -982,7 +1011,7 @@ impl<'a> Observer<'a> {
             return Ok(());
         }
 
-        self.start_transport_pending(card_id, trigger, line.at_unix);
+        self.start_transport_pending(card_id, trigger, line.at_unix)?;
         self.append_to_recent(line.at_unix, &line.message, None)?;
         self.prune(line.at_unix);
         Ok(())
@@ -994,8 +1023,14 @@ impl<'a> Observer<'a> {
         let pending_episodes = std::mem::take(&mut self.pending);
         for mut pending in pending_episodes {
             if now_unix >= pending.deadline {
-                pending.incident.journal = self.context(pending.incident.at_unix);
-                let id = self.store.insert(&pending.incident)?;
+                // A restarted watcher has no journal buffer yet. Keep the
+                // context that was saved with the pending row.
+                if let Some(journal) = self.context(pending.incident.at_unix) {
+                    pending.incident.journal = Some(journal);
+                }
+                let id = self
+                    .store
+                    .promote_pending(pending.store_id, &pending.incident)?;
                 self.recent.push(RecentRow {
                     at_unix: pending.incident.at_unix,
                     id,
@@ -1150,8 +1185,9 @@ impl<'a> Observer<'a> {
 
             if disconnected {
                 // A normal disconnect is not an incident. It cancels a
-                // teardown episode but keeps a real deviation row.
-                self.cancel_pending(*id, at_unix);
+                // teardown episode, but a journal line already proved a
+                // deviation, and the model keeps that pending record.
+                self.cancel_teardown_pending(*id, at_unix)?;
                 self.disconnects.push((*id, at_unix));
                 eprintln!("btguard watch: disconnected {}", old.name);
                 continue;
@@ -1194,7 +1230,7 @@ impl<'a> Observer<'a> {
         new: &CardState,
         at_unix: i64,
     ) -> Result<()> {
-        self.cancel_pending(card_id, at_unix);
+        self.cancel_pending(card_id, at_unix)?;
         let journal = self.context(at_unix);
 
         if let Some(codec_row) = self.recent_codec_row(card_id, at_unix).cloned() {
@@ -1280,6 +1316,12 @@ impl<'a> Observer<'a> {
             .find(|pending| pending.card_id == card_id && (pending.at_unix - at_unix).abs() <= 1)
         {
             pending.incident.codec = Some(codec.to_owned());
+            pending.store_id = self.store.save_pending(
+                pending.card_id,
+                pending.deadline,
+                pending.from_journal,
+                &pending.incident,
+            )?;
             return Ok(());
         }
 
@@ -1420,7 +1462,7 @@ impl<'a> Observer<'a> {
             })
     }
 
-    fn start_off_pending(&mut self, card: &Card, at_unix: i64) {
+    fn start_off_pending(&mut self, card: &Card, at_unix: i64) -> Result<()> {
         if let Some(pending) = self
             .pending
             .iter_mut()
@@ -1430,33 +1472,51 @@ impl<'a> Observer<'a> {
             pending.incident.codec = self.last_codecs.get(&card.id).cloned();
             pending.incident.detail =
                 Some("card is connected but silent on the off profile".to_owned());
-            return;
+            pending.store_id = self.store.save_pending(
+                pending.card_id,
+                pending.deadline,
+                pending.from_journal,
+                &pending.incident,
+            )?;
+            return Ok(());
         }
 
         let profile_before = self.last_profiles.get(&card.id).cloned();
         let codec = self.last_codecs.get(&card.id).cloned();
         let journal = self.context(at_unix);
+        let incident = Incident {
+            at_unix,
+            kind: kind::PROFILE_CHANGE.to_owned(),
+            device: Some(card.name.clone()),
+            profile_before,
+            profile_after: Some("off".to_owned()),
+            codec,
+            detail: Some("card is connected but silent on the off profile".to_owned()),
+            journal,
+        };
+        let deadline = at_unix + PENDING_SECONDS;
+        let store_id = self
+            .store
+            .save_pending(card.id, deadline, false, &incident)?;
         self.pending.push(Pending {
+            store_id,
             card_id: card.id,
             at_unix,
-            deadline: at_unix + PENDING_SECONDS,
-            incident: Incident {
-                at_unix,
-                kind: kind::PROFILE_CHANGE.to_owned(),
-                device: Some(card.name.clone()),
-                profile_before,
-                profile_after: Some("off".to_owned()),
-                codec,
-                detail: Some("card is connected but silent on the off profile".to_owned()),
-                journal,
-            },
+            deadline,
+            incident,
             from_journal: false,
         });
+        Ok(())
     }
 
-    fn start_transport_pending(&mut self, card_id: u64, trigger: &'static str, at_unix: i64) {
+    fn start_transport_pending(
+        &mut self,
+        card_id: u64,
+        trigger: &'static str,
+        at_unix: i64,
+    ) -> Result<()> {
         let Some(card) = self.cards.get(&card_id) else {
-            return;
+            return Ok(());
         };
         let profile = self
             .last_profiles
@@ -1465,23 +1525,29 @@ impl<'a> Observer<'a> {
             .or_else(|| card.profile.clone());
         let codec = self.last_codecs.get(&card_id).cloned();
         let journal = self.context(at_unix);
-
+        let incident = Incident {
+            at_unix,
+            kind: trigger.to_owned(),
+            device: Some(card.name.clone()),
+            profile_before: None,
+            profile_after: profile,
+            codec,
+            detail: None,
+            journal,
+        };
+        let deadline = at_unix + PENDING_SECONDS;
+        let store_id = self
+            .store
+            .save_pending(card_id, deadline, true, &incident)?;
         self.pending.push(Pending {
+            store_id,
             card_id,
             at_unix,
-            deadline: at_unix + PENDING_SECONDS,
-            incident: Incident {
-                at_unix,
-                kind: trigger.to_owned(),
-                device: Some(card.name.clone()),
-                profile_before: None,
-                profile_after: profile,
-                codec,
-                detail: None,
-                journal,
-            },
+            deadline,
+            incident,
             from_journal: true,
         });
+        Ok(())
     }
 
     fn has_pending(&self, card_id: u64, at_unix: i64) -> bool {
@@ -1490,10 +1556,41 @@ impl<'a> Observer<'a> {
             .any(|pending| pending.card_id == card_id && (pending.at_unix - at_unix).abs() <= 1)
     }
 
-    fn cancel_pending(&mut self, card_id: u64, at_unix: i64) {
-        self.pending.retain(|pending| {
-            !(pending.card_id == card_id && (pending.at_unix - at_unix).abs() <= CONTEXT_SECONDS)
-        });
+    fn cancel_pending(&mut self, card_id: u64, at_unix: i64) -> Result<()> {
+        self.cancel_pending_within(card_id, at_unix, CONTEXT_SECONDS)
+    }
+
+    /// Cancel a pending episode for a card that started within `window`.
+    fn cancel_pending_within(&mut self, card_id: u64, at_unix: i64, window: i64) -> Result<()> {
+        self.cancel_matching(card_id, at_unix, window, false)
+    }
+
+    /// A disconnect cancels a teardown episode, but it keeps a record that a
+    /// journal line already proved. The model's `Disconnect` leaves it pending.
+    fn cancel_teardown_pending(&mut self, card_id: u64, at_unix: i64) -> Result<()> {
+        self.cancel_matching(card_id, at_unix, CONTEXT_SECONDS, true)
+    }
+
+    fn cancel_matching(
+        &mut self,
+        card_id: u64,
+        at_unix: i64,
+        window: i64,
+        keep_journal_evidence: bool,
+    ) -> Result<()> {
+        let mut keep = Vec::new();
+        for pending in std::mem::take(&mut self.pending) {
+            let canceled = pending.card_id == card_id
+                && (pending.at_unix - at_unix).abs() <= window
+                && !(keep_journal_evidence && pending.from_journal);
+            if canceled {
+                self.store.drop_pending(pending.store_id)?;
+            } else {
+                keep.push(pending);
+            }
+        }
+        self.pending = keep;
+        Ok(())
     }
 
     fn recent_journal_row(&self, trigger: &str, at_unix: i64) -> Option<&RecentRow> {
@@ -2067,6 +2164,10 @@ mod tests {
         observer.flush_pending(T + 8).unwrap();
 
         assert!(recorded(&store).is_empty());
+        assert!(
+            store.load_pending().unwrap().is_empty(),
+            "a canceled teardown must not survive a restart"
+        );
     }
 
     #[test]
@@ -2084,7 +2185,23 @@ mod tests {
     }
 
     #[test]
-    fn a_transport_line_before_a_normal_disconnect_records_nothing() {
+    fn a_transport_failure_then_a_same_second_disconnect_is_one_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 5))
+            .unwrap();
+        remove(&mut observer, 98, T + 5);
+        observer.flush_pending(T + 8).unwrap();
+
+        let row = only(&recorded(&store), kind::TRANSPORT_FAILURE);
+        assert_eq!(row.at_unix, T + 5);
+        assert_eq!(row.device.as_deref(), Some("bluez_card.1C_0A_E0_A3_E2_D0"));
+    }
+
+    #[test]
+    fn a_transport_failure_then_a_one_second_disconnect_is_one_row() {
         let (_dir, store) = store();
         let mut observer = baseline(&store, WITH_EARBUDS, T);
 
@@ -2094,7 +2211,63 @@ mod tests {
         remove(&mut observer, 98, T + 6);
         observer.flush_pending(T + 8).unwrap();
 
-        assert!(recorded(&store).is_empty());
+        let row = only(&recorded(&store), kind::TRANSPORT_FAILURE);
+        assert_eq!(row.at_unix, T + 5);
+        assert!(
+            row.journal
+                .as_deref()
+                .unwrap()
+                .contains("Failure in Bluetooth audio transport")
+        );
+    }
+
+    #[test]
+    fn a_full_snapshot_with_a_pending_transport_is_one_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 5))
+            .unwrap();
+        // A pw-dump restart delivers a full snapshot that has no card.
+        observer
+            .on_monitor(&dump(WITHOUT_EARBUDS), T + 6, true)
+            .unwrap();
+        observer.flush_pending(T + 8).unwrap();
+
+        let row = only(&recorded(&store), kind::TRANSPORT_FAILURE);
+        assert_eq!(row.at_unix, T + 5);
+    }
+
+    #[test]
+    fn a_pending_transport_survives_a_restart() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 5))
+            .unwrap();
+        assert_eq!(
+            store.load_pending().unwrap().len(),
+            1,
+            "the pending row is durable before the journal cursor advances"
+        );
+        // Simulate a crash: the in-memory episode is gone, the store is not.
+        drop(observer);
+
+        let mut restarted = Observer::new(&store);
+        restarted.restore_pending().unwrap();
+        restarted.flush_pending(T + 8).unwrap();
+
+        let row = only(&recorded(&store), kind::TRANSPORT_FAILURE);
+        assert_eq!(row.at_unix, T + 5);
+        assert!(
+            row.journal
+                .as_deref()
+                .unwrap()
+                .contains("Failure in Bluetooth audio transport")
+        );
+        assert!(store.load_pending().unwrap().is_empty());
     }
 
     #[test]
@@ -2428,6 +2601,35 @@ mod tests {
         observer.flush_pending(T + 8).unwrap();
 
         assert!(recorded(&store).is_empty());
+        assert!(
+            store.load_pending().unwrap().is_empty(),
+            "a canceled off episode must not survive a restart"
+        );
+    }
+
+    #[test]
+    fn a_restored_off_pending_is_not_started_twice() {
+        let (_dir, store) = store();
+        let objects = dump(WITH_EARBUDS);
+
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        let mut first = baseline(&store, WITH_EARBUDS, T);
+        first.on_monitor(&[card.clone()], T + 5, false).unwrap();
+        assert_eq!(store.load_pending().unwrap().len(), 1);
+        drop(first);
+
+        let mut restarted = Observer::new(&store);
+        restarted.restore_pending().unwrap();
+        // The first snapshot, three seconds later, still shows the card off.
+        restarted.on_monitor(&[card], T + 8, true).unwrap();
+        restarted.flush_pending(T + 10).unwrap();
+
+        let rows = recorded(&store);
+        let row = only(&rows, kind::PROFILE_CHANGE);
+        assert_eq!(rows.len(), 1, "rows: {rows:#?}");
+        assert_eq!(row.at_unix, T + 5);
+        assert_eq!(row.profile_after.as_deref(), Some("off"));
     }
 
     #[test]
