@@ -894,7 +894,9 @@ impl<'a> Observer<'a> {
             self.start_off_pending(&card, at_unix);
         }
         for id in off_ended {
-            self.cancel_pending(id, at_unix);
+            // A return to audio must cancel the episode anywhere inside the
+            // pending window, or a return at the deadline writes an off row.
+            self.cancel_pending_within(id, at_unix, PENDING_SECONDS);
         }
 
         let after = self.card_states();
@@ -1491,8 +1493,13 @@ impl<'a> Observer<'a> {
     }
 
     fn cancel_pending(&mut self, card_id: u64, at_unix: i64) {
+        self.cancel_pending_within(card_id, at_unix, CONTEXT_SECONDS);
+    }
+
+    /// Cancel a pending episode for a card that started within `window`.
+    fn cancel_pending_within(&mut self, card_id: u64, at_unix: i64, window: i64) {
         self.pending.retain(|pending| {
-            !(pending.card_id == card_id && (pending.at_unix - at_unix).abs() <= CONTEXT_SECONDS)
+            !(pending.card_id == card_id && (pending.at_unix - at_unix).abs() <= window)
         });
     }
 
@@ -2428,6 +2435,26 @@ mod tests {
         observer.flush_pending(T + 8).unwrap();
 
         assert!(recorded(&store).is_empty());
+    }
+
+    #[test]
+    fn off_then_back_on_two_seconds_later_is_not_a_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 5, false).unwrap();
+        observer
+            .on_monitor(&[object(&objects, 98)], T + 7, false)
+            .unwrap();
+        observer.flush_pending(T + 8).unwrap();
+
+        assert!(
+            recorded(&store).is_empty(),
+            "a return at the pending deadline must cancel the off row"
+        );
     }
 
     #[test]
