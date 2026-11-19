@@ -12,10 +12,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -41,6 +42,12 @@ const BALANCE_DROP_DB: f64 = 3.0;
 const RECV_TICK: Duration = Duration::from_millis(250);
 /// Give up after this many short-lived children in a row.
 const MAX_RESTART_FAILURES: usize = 5;
+/// A child that lives at most this long counts as a start failure.
+const SHORT_LIVED: Duration = Duration::from_secs(2);
+/// `journalctl` writes this when it cannot use `--after-cursor`.
+const CURSOR_REJECTED: &str = "failed to seek to cursor";
+/// Keep at most this much of a child's stderr for diagnosis.
+const STDERR_LIMIT: usize = 8 * 1024;
 
 pub fn watch() -> Result<()> {
     let _lock = WatchLock::acquire(&paths::watch_lock_path()?)?;
@@ -86,15 +93,14 @@ fn run_loop(
             }
             Ok(Event::Stopped { source, error }) => {
                 match error {
-                    Some(error) => eprintln!(
-                        "btguard watch: {} stopped: {error}; restarting",
-                        source.name()
-                    ),
-                    None => eprintln!("btguard watch: {} stopped; restarting", source.name()),
+                    Some(error) => {
+                        eprintln!("btguard watch: {} stopped: {error}", source.name())
+                    }
+                    None => eprintln!("btguard watch: {} stopped", source.name()),
                 }
                 sources.restart(source)?;
             }
-            Err(RecvTimeoutError::Timeout) => sources.retry_due(now)?,
+            Err(RecvTimeoutError::Timeout) => sources.retry_due()?,
             Err(RecvTimeoutError::Disconnected) => {
                 bail!("both input readers stopped");
             }
@@ -109,14 +115,14 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-fn backoff(failures: usize) -> i64 {
-    match failures {
+fn backoff(failures: usize) -> Duration {
+    Duration::from_secs(match failures {
         0 | 1 => 1,
         2 => 2,
         3 => 4,
         4 => 8,
         _ => 16,
-    }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,21 +154,55 @@ enum Event {
 
 struct Input {
     child: Option<Child>,
-    started_at: i64,
+    started_at: Instant,
     used_cursor: bool,
-    retry_at: i64,
+    retry_at: Instant,
     failures: usize,
+    /// Recent stderr from the journal child; empty for the monitor.
+    stderr: StderrCapture,
+    stderr_reader: Option<thread::JoinHandle<()>>,
 }
 
 impl Input {
     fn new() -> Self {
+        let now = Instant::now();
         Self {
             child: None,
-            started_at: 0,
+            started_at: now,
             used_cursor: false,
-            retry_at: 0,
+            retry_at: now,
             failures: 0,
+            stderr: StderrCapture::default(),
+            stderr_reader: None,
         }
+    }
+}
+
+/// The last lines a child wrote to stderr. `journalctl` says there when it
+/// rejects a cursor; a transient failure looks different.
+#[derive(Clone, Default)]
+struct StderrCapture {
+    text: Arc<Mutex<String>>,
+}
+
+impl StderrCapture {
+    fn push(&self, line: &str) {
+        let mut text = self
+            .text
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if text.len() < STDERR_LIMIT {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+
+    fn contains(&self, needle: &str) -> bool {
+        let text = self
+            .text
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        text.to_ascii_lowercase().contains(needle)
     }
 }
 
@@ -184,29 +224,23 @@ impl Sources {
     }
 
     fn start_monitor(&mut self) {
-        if let Some(mut child) = self.monitor.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        reap(&mut self.monitor);
         match spawn_monitor(self.sender.clone()) {
             Ok(child) => {
                 self.monitor.child = Some(child);
-                self.monitor.started_at = now_unix();
+                self.monitor.started_at = Instant::now();
                 self.monitor.used_cursor = false;
             }
             Err(error) => {
                 self.monitor.failures += 1;
-                self.monitor.retry_at = now_unix() + backoff(self.monitor.failures);
+                self.monitor.retry_at = Instant::now() + backoff(self.monitor.failures);
                 eprintln!("btguard watch: pw-dump failed to start: {error:#}");
             }
         }
     }
 
     fn start_journal(&mut self) {
-        if let Some(mut child) = self.journal.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        reap(&mut self.journal);
         let cursor = match self.cursor.read() {
             Ok(cursor) => cursor,
             Err(error) => {
@@ -214,61 +248,45 @@ impl Sources {
                 None
             }
         };
-        match spawn_journal(self.sender.clone(), cursor.clone()) {
-            Ok(child) => {
+        let stderr = StderrCapture::default();
+        match spawn_journal(self.sender.clone(), cursor.clone(), stderr.clone()) {
+            Ok((child, stderr_reader)) => {
                 self.journal.child = Some(child);
-                self.journal.started_at = now_unix();
+                self.journal.started_at = Instant::now();
                 self.journal.used_cursor = cursor.is_some();
+                self.journal.stderr = stderr;
+                self.journal.stderr_reader = Some(stderr_reader);
             }
             Err(error) => {
                 self.journal.failures += 1;
-                self.journal.retry_at = now_unix() + backoff(self.journal.failures);
+                self.journal.retry_at = Instant::now() + backoff(self.journal.failures);
                 eprintln!("btguard watch: journalctl failed to start: {error:#}");
             }
         }
     }
 
     fn restart(&mut self, source: Source) -> Result<()> {
-        let now = now_unix();
-        let (lived, status, used_cursor) = match source {
-            Source::Monitor => {
-                let status = self
-                    .monitor
-                    .child
-                    .take()
-                    .and_then(|mut child| child.wait().ok());
-                (
-                    now - self.monitor.started_at,
-                    status,
-                    self.monitor.used_cursor,
-                )
-            }
-            Source::Journal => {
-                let status = self
-                    .journal
-                    .child
-                    .take()
-                    .and_then(|mut child| child.wait().ok());
-                (
-                    now - self.journal.started_at,
-                    status,
-                    self.journal.used_cursor,
-                )
-            }
-        };
-
-        let failures = {
+        let now = Instant::now();
+        let (lived, failures, cursor_rejected) = {
             let input = match source {
                 Source::Monitor => &mut self.monitor,
                 Source::Journal => &mut self.journal,
             };
-            if lived <= 2 {
-                input.failures += 1;
+            // The reader reports `Stopped` on a parse error or EOF while the
+            // child can still run. Kill it, or `wait` blocks the watcher.
+            reap(input);
+            let lived = now.saturating_duration_since(input.started_at);
+            input.failures = if lived <= SHORT_LIVED {
+                input.failures + 1
             } else {
-                input.failures = 0;
-            }
-            input.failures
+                0
+            };
+            let cursor_rejected = source == Source::Journal
+                && input.used_cursor
+                && input.stderr.contains(CURSOR_REJECTED);
+            (lived, input.failures, cursor_rejected)
         };
+
         if failures >= MAX_RESTART_FAILURES {
             bail!(
                 "{} stopped {failures} times in a row; giving up",
@@ -276,15 +294,29 @@ impl Sources {
             );
         }
 
-        if source == Source::Journal
-            && used_cursor
-            && lived <= 2
-            && status.map(|status| !status.success()).unwrap_or(false)
-        {
+        if cursor_rejected {
             eprintln!("btguard watch: journal cursor was rejected; starting at the tail");
             self.cursor.clear()?;
         }
 
+        if lived <= SHORT_LIVED {
+            // A child that starts and exits at once is a failure like a spawn
+            // error: wait before the next start instead of spinning.
+            let delay = backoff(failures);
+            eprintln!(
+                "btguard watch: {} stopped after {}s; retrying in {}s",
+                source.name(),
+                lived.as_secs(),
+                delay.as_secs()
+            );
+            match source {
+                Source::Monitor => self.monitor.retry_at = now + delay,
+                Source::Journal => self.journal.retry_at = now + delay,
+            }
+            return Ok(());
+        }
+
+        eprintln!("btguard watch: restarting {}", source.name());
         match source {
             Source::Monitor => self.start_monitor(),
             Source::Journal => self.start_journal(),
@@ -292,7 +324,8 @@ impl Sources {
         Ok(())
     }
 
-    fn retry_due(&mut self, now: i64) -> Result<()> {
+    fn retry_due(&mut self) -> Result<()> {
+        let now = Instant::now();
         if self.monitor.child.is_none() && now >= self.monitor.retry_at {
             self.start_monitor();
         }
@@ -308,12 +341,19 @@ impl Sources {
     }
 
     fn stop(&mut self) {
-        for input in [&mut self.monitor, &mut self.journal] {
-            if let Some(mut child) = input.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
+        reap(&mut self.monitor);
+        reap(&mut self.journal);
+    }
+}
+
+/// Stop a child and collect its stderr.
+fn reap(input: &mut Input) {
+    if let Some(mut child) = input.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    if let Some(reader) = input.stderr_reader.take() {
+        let _ = reader.join();
     }
 }
 
@@ -342,13 +382,19 @@ fn spawn_monitor(sender: Sender<Event>) -> Result<Child> {
     Ok(child)
 }
 
-fn spawn_journal(sender: Sender<Event>, cursor: Option<String>) -> Result<Child> {
+fn spawn_journal(
+    sender: Sender<Event>,
+    cursor: Option<String>,
+    stderr: StderrCapture,
+) -> Result<(Child, thread::JoinHandle<()>)> {
     let mut command = Command::new("journalctl");
     command.args(journal_args(cursor.as_deref()));
+    // Keep journalctl's own diagnostics in English; the watcher reads them.
+    command.env("LC_ALL", "C");
 
     let mut child = command
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .context("start journalctl --follow")?;
     let stdout = match child.stdout.take() {
@@ -359,8 +405,31 @@ fn spawn_journal(sender: Sender<Event>, cursor: Option<String>) -> Result<Child>
             bail!("journalctl wrote no stdout");
         }
     };
+    let stderr_pipe = match child.stderr.take() {
+        Some(stderr) => stderr,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("journalctl wrote no stderr");
+        }
+    };
+    let stderr_reader = spawn_stderr_reader(stderr_pipe, stderr);
     spawn_journal_reader(stdout, sender);
-    Ok(child)
+    Ok((child, stderr_reader))
+}
+
+/// Forward a child's stderr to the watcher's log and keep it for diagnosis.
+fn spawn_stderr_reader(stderr: ChildStderr, capture: StderrCapture) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines() {
+            let Ok(line) = line else {
+                return;
+            };
+            eprintln!("{line}");
+            capture.push(&line);
+        }
+    })
 }
 
 /// Resume after the saved cursor. A first run starts at the live tail.
