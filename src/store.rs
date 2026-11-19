@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, ErrorCode, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
 use crate::paths;
 
@@ -27,6 +27,21 @@ CREATE TABLE IF NOT EXISTS incidents (
 );
 CREATE INDEX IF NOT EXISTS incidents_at_unix ON incidents(at_unix);
 "#;
+
+/// The columns version 1 expects, with the type affinity SQLite must report
+/// and whether the column rejects NULL. `id` is checked separately: it must
+/// stay the `INTEGER PRIMARY KEY` rowid alias that `last_insert_rowid` returns.
+const V1_COLUMNS: [(&str, Affinity, bool); 9] = [
+    ("id", Affinity::Integer, false),
+    ("at_unix", Affinity::Integer, true),
+    ("kind", Affinity::Text, true),
+    ("device", Affinity::Text, false),
+    ("profile_before", Affinity::Text, false),
+    ("profile_after", Affinity::Text, false),
+    ("codec", Affinity::Text, false),
+    ("detail", Affinity::Text, false),
+    ("journal", Affinity::Text, false),
+];
 
 /// The incident kinds this tool records. Keep the list in sync with the README.
 pub mod kind {
@@ -82,6 +97,220 @@ fn enable_wal(conn: &Connection) -> Result<()> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Affinity {
+    Integer,
+    Text,
+    Blob,
+    Real,
+    Numeric,
+}
+
+/// SQLite's declared-type-to-affinity rules.
+fn affinity(declared_type: &str) -> Affinity {
+    let declared_type = declared_type.to_ascii_uppercase();
+    if declared_type.contains("INT") {
+        Affinity::Integer
+    } else if declared_type.contains("CHAR")
+        || declared_type.contains("CLOB")
+        || declared_type.contains("TEXT")
+    {
+        Affinity::Text
+    } else if declared_type.contains("BLOB") || declared_type.is_empty() {
+        Affinity::Blob
+    } else if declared_type.contains("REAL")
+        || declared_type.contains("FLOA")
+        || declared_type.contains("DOUB")
+    {
+        Affinity::Real
+    } else {
+        Affinity::Numeric
+    }
+}
+
+struct Column {
+    name: String,
+    declared_type: String,
+    not_null: bool,
+    has_default: bool,
+    pk: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncidentsTable {
+    Missing,
+    V1,
+    WrongShape,
+}
+
+/// Bring the database to the version 1 schema.
+///
+/// A table that cannot serve the version 1 contract is never dropped. It is
+/// renamed and left beside the new table, so its rows stay available for
+/// recovery. The version itself does not change: the target schema is still 1.
+fn prepare_schema(conn: &mut Connection, path: &Path) -> Result<()> {
+    let version = user_version(conn)?;
+    check_schema_version(path, version)?;
+    if version == SCHEMA_VERSION && incidents_table(conn)? == IncidentsTable::V1 {
+        return Ok(());
+    }
+
+    let transaction = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .context("start the schema transaction")?;
+
+    // Recheck under the write lock: another process may have migrated the
+    // database between the read above and this transaction.
+    let version = user_version(&transaction)?;
+    check_schema_version(path, version)?;
+
+    if incidents_table(&transaction)? == IncidentsTable::WrongShape {
+        let legacy = quarantine_incidents(&transaction)?;
+        eprintln!(
+            "btguard: the incidents table had an unexpected shape; moved it to {legacy} and kept its rows"
+        );
+    }
+
+    transaction
+        .execute_batch(SCHEMA_V1)
+        .context("create the incident schema")?;
+    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    transaction
+        .commit()
+        .context("commit the schema transaction")?;
+    Ok(())
+}
+
+fn user_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+fn check_schema_version(path: &Path, version: i64) -> Result<()> {
+    if version > SCHEMA_VERSION {
+        bail!(
+            "{} uses schema version {version}, but this build understands only {SCHEMA_VERSION}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn incidents_table(conn: &Connection) -> Result<IncidentsTable> {
+    let object_type: Option<String> = conn
+        .query_row(
+            "SELECT type FROM sqlite_master WHERE name = 'incidents' COLLATE NOCASE",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    match object_type.as_deref() {
+        None => Ok(IncidentsTable::Missing),
+        Some("table") => {
+            if columns_match_v1(conn)? {
+                Ok(IncidentsTable::V1)
+            } else {
+                Ok(IncidentsTable::WrongShape)
+            }
+        }
+        Some(other) => bail!("the database has a {other} named incidents, not a table"),
+    }
+}
+
+fn columns_match_v1(conn: &Connection) -> Result<bool> {
+    let mut statement = conn.prepare("PRAGMA table_info(incidents)")?;
+    let columns = statement
+        .query_map([], |row| {
+            Ok(Column {
+                name: row.get(1)?,
+                declared_type: row.get(2)?,
+                not_null: row.get::<_, i64>(3)? != 0,
+                has_default: row.get::<_, Option<String>>(4)?.is_some(),
+                pk: row.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut seen = [false; V1_COLUMNS.len()];
+    for column in &columns {
+        let Some(index) = V1_COLUMNS
+            .iter()
+            .position(|(name, _, _)| column.name.eq_ignore_ascii_case(name))
+        else {
+            // An extra column is harmless only when this store can omit it.
+            if column.not_null && !column.has_default {
+                return Ok(false);
+            }
+            continue;
+        };
+        if seen[index] {
+            return Ok(false);
+        }
+        seen[index] = true;
+
+        let (name, expected_affinity, not_null) = V1_COLUMNS[index];
+        if name == "id" {
+            // `last_insert_rowid` and the `id` column only agree when this is
+            // the exact rowid alias.
+            if column.pk != 1 || !column.declared_type.trim().eq_ignore_ascii_case("INTEGER") {
+                return Ok(false);
+            }
+        } else if column.pk != 0
+            || column.not_null != not_null
+            || affinity(&column.declared_type) != expected_affinity
+        {
+            return Ok(false);
+        }
+    }
+
+    Ok(seen.iter().all(|matched| *matched))
+}
+
+/// Move the wrong-shape `incidents` table to a free `incidents_legacy*` name.
+fn quarantine_incidents(conn: &Connection) -> Result<String> {
+    let legacy = next_legacy_name(conn)?;
+
+    // A renamed table keeps its index names. Free the name that the new table
+    // needs. An index holds no incident rows, so dropping it loses no data.
+    let legacy_index: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM sqlite_master
+             WHERE type = 'index'
+               AND name = 'incidents_at_unix'
+               AND tbl_name = 'incidents' COLLATE NOCASE
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if legacy_index {
+        conn.execute_batch("DROP INDEX incidents_at_unix")
+            .context("drop the index of the old incidents table")?;
+    }
+
+    conn.execute_batch(&format!("ALTER TABLE incidents RENAME TO \"{legacy}\""))
+        .context("move the old incidents table aside")?;
+    Ok(legacy)
+}
+
+fn next_legacy_name(conn: &Connection) -> Result<String> {
+    for suffix in 1..=1000 {
+        let name = if suffix == 1 {
+            "incidents_legacy".to_owned()
+        } else {
+            format!("incidents_legacy_{suffix}")
+        };
+        let taken: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1 COLLATE NOCASE)",
+            params![name],
+            |row| row.get(0),
+        )?;
+        if !taken {
+            return Ok(name);
+        }
+    }
+    bail!("no free name for the old incidents table")
+}
+
 impl Store {
     pub fn open_default() -> Result<Self> {
         Self::open(&paths::db_path()?)
@@ -97,26 +326,7 @@ impl Store {
             Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         enable_wal(&conn)?;
-
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > SCHEMA_VERSION {
-            bail!(
-                "{} uses schema version {version}, but this build understands only {SCHEMA_VERSION}",
-                path.display()
-            );
-        }
-        if version < 1 {
-            let transaction = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .context("start the schema transaction")?;
-            transaction
-                .execute_batch(SCHEMA_V1)
-                .context("create the incident schema")?;
-            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            transaction
-                .commit()
-                .context("commit the schema transaction")?;
-        }
+        prepare_schema(&mut conn, path)?;
 
         Ok(Self { conn })
     }
@@ -373,16 +583,149 @@ mod tests {
         let path = dir.path().join("incidents.db");
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute(
+            "INSERT INTO incidents (at_unix, kind) VALUES (?1, ?2)",
+            params![1_700_000_000, kind::TRANSPORT_FAILURE],
+        )
+        .unwrap();
         drop(conn);
 
         let store = Store::open(&path).expect("repair the partial schema");
-        assert_eq!(store.summary().unwrap().total, 0);
+        assert_eq!(store.summary().unwrap().total, 1);
 
         let conn = Connection::open(&path).unwrap();
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_wrong_shape_table_is_moved_aside() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("incidents.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE incidents (id INTEGER PRIMARY KEY);
+             INSERT INTO incidents (id) VALUES (7);
+             PRAGMA user_version = 0;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).expect("repair the wrong shape");
+        assert_eq!(store.summary().unwrap().total, 0);
+        let id = store
+            .insert(&sample(1_700_000_000, kind::TRANSPORT_FAILURE))
+            .unwrap();
+        assert!(id > 0);
+        assert_eq!(store.since(0, 10).unwrap().len(), 1);
+        drop(store);
+
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let legacy: i64 = conn
+            .query_row("SELECT id FROM incidents_legacy", [], |row| row.get(0))
+            .expect("the old rows are still there");
+        assert_eq!(legacy, 7);
+    }
+
+    #[test]
+    fn a_wrong_shape_table_at_version_one_is_moved_aside() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("incidents.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE incidents (id INTEGER PRIMARY KEY);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).expect("repair the wrong shape");
+        assert_eq!(store.summary().unwrap().total, 0);
+        store
+            .insert(&sample(1_700_000_000, kind::TRANSPORT_FAILURE))
+            .unwrap();
+        drop(store);
+
+        let conn = Connection::open(&path).unwrap();
+        let legacy: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'incidents_legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy, 1);
+    }
+
+    #[test]
+    fn an_old_index_does_not_block_the_repair() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("incidents.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE incidents (id INTEGER PRIMARY KEY, at_unix INTEGER NOT NULL);
+             CREATE INDEX incidents_at_unix ON incidents(at_unix);
+             INSERT INTO incidents (at_unix) VALUES (1700000000);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).expect("repair a table with an old index");
+        assert_eq!(store.summary().unwrap().total, 0);
+        store
+            .insert(&sample(1_700_000_000, kind::TRANSPORT_FAILURE))
+            .unwrap();
+        drop(store);
+
+        let conn = Connection::open(&path).unwrap();
+        let index_on_new_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'incidents_at_unix' AND tbl_name = 'incidents'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_on_new_table, 1);
+        let legacy: i64 = conn
+            .query_row("SELECT at_unix FROM incidents_legacy", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(legacy, 1_700_000_000);
+    }
+
+    #[test]
+    fn an_existing_legacy_table_is_not_overwritten() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("incidents.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE incidents (id INTEGER PRIMARY KEY);
+             INSERT INTO incidents (id) VALUES (7);
+             CREATE TABLE incidents_legacy (id INTEGER PRIMARY KEY);
+             INSERT INTO incidents_legacy (id) VALUES (99);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).expect("repair beside an existing legacy table");
+        assert_eq!(store.summary().unwrap().total, 0);
+        drop(store);
+
+        let conn = Connection::open(&path).unwrap();
+        let kept: i64 = conn
+            .query_row("SELECT id FROM incidents_legacy", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, 99);
+        let moved: i64 = conn
+            .query_row("SELECT id FROM incidents_legacy_2", [], |row| row.get(0))
+            .expect("the wrong-shape rows moved to the next free name");
+        assert_eq!(moved, 7);
     }
 
     #[test]
