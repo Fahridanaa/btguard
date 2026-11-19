@@ -86,7 +86,12 @@ fn run_loop(
 ) -> Result<()> {
     loop {
         let now = now_unix();
-        observer.flush_pending(now)?;
+        // A restarted watcher must see its first snapshot before it flushes a
+        // restored off episode: the snapshot is the evidence that the card
+        // returned during the downtime.
+        if observer.initialized {
+            observer.flush_pending(now)?;
+        }
         if sources.exhausted() {
             bail!("could not keep the input processes alive");
         }
@@ -957,6 +962,27 @@ impl<'a> Observer<'a> {
         Ok(())
     }
 
+    /// A restarted watcher cannot see a return to audio during its downtime.
+    /// The first snapshot is the evidence: an off episode that is no longer
+    /// off, or whose card is gone, has ended and makes no row.
+    fn settle_restored_off(&mut self) -> Result<()> {
+        let mut keep = Vec::new();
+        for pending in std::mem::take(&mut self.pending) {
+            let still_off = self
+                .cards
+                .get(&pending.card_id)
+                .and_then(|card| card.profile.as_deref())
+                == Some("off");
+            if !pending.from_journal && !still_off {
+                self.store.drop_pending(pending.store_id)?;
+            } else {
+                keep.push(pending);
+            }
+        }
+        self.pending = keep;
+        Ok(())
+    }
+
     /// Apply one array from `pw-dump --monitor`.
     ///
     /// The first array of each process is a full snapshot. The first snapshot
@@ -978,6 +1004,10 @@ impl<'a> Observer<'a> {
         }
         for object in objects {
             self.apply(object);
+        }
+
+        if baseline {
+            self.settle_restored_off()?;
         }
 
         let mut off_cards = Vec::new();
@@ -2855,6 +2885,34 @@ mod tests {
         assert_eq!(rows.len(), 1, "rows: {rows:#?}");
         assert_eq!(row.at_unix, T + 5);
         assert_eq!(row.profile_after.as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn a_restored_off_episode_that_returned_during_downtime_is_not_a_row() {
+        let (_dir, store) = store();
+        let objects = dump(WITH_EARBUDS);
+
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        let mut first = baseline(&store, WITH_EARBUDS, T);
+        first.on_monitor(&[card], T + 5, false).unwrap();
+        assert_eq!(store.load_pending().unwrap().len(), 1);
+        drop(first);
+
+        let mut restarted = Observer::new(&store);
+        restarted.restore_pending().unwrap();
+        // The watcher was down when the card returned. Its first snapshot is
+        // the evidence that the off episode ended.
+        restarted
+            .on_monitor(&dump(WITH_EARBUDS), T + 8, true)
+            .unwrap();
+        restarted.flush_pending(T + 10).unwrap();
+
+        assert!(
+            recorded(&store).is_empty(),
+            "a return during downtime must not leave an off row"
+        );
+        assert!(store.load_pending().unwrap().is_empty());
     }
 
     #[test]
