@@ -33,6 +33,15 @@ const CONTEXT_LINES: usize = 500;
 /// A pending episode waits until the end of the next second, so a teardown
 /// that starts in the next second can cancel it.
 const PENDING_SECONDS: i64 = 2;
+/// The healthy profile and codec. A return to these is a repair, not a
+/// deviation, so it writes no row.
+const TARGET_PROFILE: &str = "a2dp-sink-sbc";
+const TARGET_CODEC: &str = "sbc";
+/// An AAC selection can arrive as a profile change and a codec change, in
+/// either order. Fold the two within the same window a pending episode waits.
+const AAC_PROFILE: &str = "a2dp-sink-aac";
+const AAC_CODEC: &str = "aac";
+const AAC_FOLD_SECONDS: i64 = PENDING_SECONDS;
 /// A stream that is at least this far below the right channel is corrected.
 const CORRECTED_DB: f64 = -6.0;
 /// A correction that moves toward flat by this much is a deviation.
@@ -960,7 +969,7 @@ impl<'a> Observer<'a> {
             return Ok(());
         }
 
-        if let Some(row) = self.recent_profile_row(card_id, line.at_unix) {
+        if let Some(row) = self.recent_profile_row(card_id, line.at_unix, CONTEXT_SECONDS) {
             self.store.append_journal(row.id, &line.message)?;
             self.append_to_recent(line.at_unix, &line.message, Some(row.id))?;
             self.prune(line.at_unix);
@@ -1194,10 +1203,31 @@ impl<'a> Observer<'a> {
         new: &CardState,
         at_unix: i64,
     ) -> Result<()> {
+        // A return to the target is the repair of a deviation, not a new
+        // deviation. It also must not erase a pending deviation that it
+        // repairs, so it does not cancel a pending episode.
+        if new.profile.as_deref() == Some(TARGET_PROFILE) {
+            eprintln!(
+                "btguard watch: profile {}: {} -> {} (repair)",
+                new.name,
+                old.profile.as_deref().unwrap_or("unknown"),
+                new.profile.as_deref().unwrap_or("unknown")
+            );
+            return Ok(());
+        }
+
         self.cancel_pending(card_id, at_unix);
         let journal = self.context(at_unix);
+        let fold_seconds = if new.profile.as_deref() == Some(AAC_PROFILE) {
+            AAC_FOLD_SECONDS
+        } else {
+            CONTEXT_SECONDS
+        };
 
-        if let Some(codec_row) = self.recent_codec_row(card_id, at_unix).cloned() {
+        if let Some(codec_row) = self
+            .recent_codec_row(card_id, at_unix, fold_seconds)
+            .cloned()
+        {
             self.store.promote_to_profile_change(
                 codec_row.id,
                 old.profile.as_deref(),
@@ -1269,7 +1299,19 @@ impl<'a> Observer<'a> {
             return Ok(());
         };
 
-        if let Some(profile_row) = self.recent_profile_row(card_id, at_unix) {
+        // A return to the healthy codec repairs the deviation. The row must
+        // keep the codec that deviated.
+        if codec == TARGET_CODEC {
+            return Ok(());
+        }
+
+        let fold_seconds = if codec == AAC_CODEC {
+            AAC_FOLD_SECONDS
+        } else {
+            CONTEXT_SECONDS
+        };
+
+        if let Some(profile_row) = self.recent_profile_row(card_id, at_unix, fold_seconds) {
             self.store.update_codec(profile_row.id, codec)?;
             return Ok(());
         }
@@ -1280,11 +1322,6 @@ impl<'a> Observer<'a> {
             .find(|pending| pending.card_id == card_id && (pending.at_unix - at_unix).abs() <= 1)
         {
             pending.incident.codec = Some(codec.to_owned());
-            return Ok(());
-        }
-
-        if let Some(codec_row) = self.recent_codec_row(card_id, at_unix).cloned() {
-            self.store.update_codec(codec_row.id, codec)?;
             return Ok(());
         }
 
@@ -1507,21 +1544,22 @@ impl<'a> Observer<'a> {
             .max_by_key(|row| row.at_unix)
     }
 
-    fn recent_profile_row(&self, card_id: u64, at_unix: i64) -> Option<&RecentCardRow> {
+    fn recent_profile_row(
+        &self,
+        card_id: u64,
+        at_unix: i64,
+        seconds: i64,
+    ) -> Option<&RecentCardRow> {
         self.profile_rows
             .iter()
-            .filter(|row| {
-                row.card_id == card_id && (row.at_unix - at_unix).abs() <= CONTEXT_SECONDS
-            })
+            .filter(|row| row.card_id == card_id && (row.at_unix - at_unix).abs() <= seconds)
             .max_by_key(|row| row.at_unix)
     }
 
-    fn recent_codec_row(&self, card_id: u64, at_unix: i64) -> Option<&RecentCardRow> {
+    fn recent_codec_row(&self, card_id: u64, at_unix: i64, seconds: i64) -> Option<&RecentCardRow> {
         self.codec_rows
             .iter()
-            .filter(|row| {
-                row.card_id == card_id && (row.at_unix - at_unix).abs() <= CONTEXT_SECONDS
-            })
+            .filter(|row| row.card_id == card_id && (row.at_unix - at_unix).abs() <= seconds)
             .max_by_key(|row| row.at_unix)
     }
 
@@ -2378,6 +2416,122 @@ mod tests {
         let rows = recorded(&store);
         let row = only(&rows, kind::PROFILE_CHANGE);
         assert_eq!(count(&rows, kind::CODEC_CHANGE), 0);
+        assert_eq!(row.codec.as_deref(), Some("aac"));
+    }
+
+    #[test]
+    fn a_profile_restore_to_the_target_is_not_a_second_incident() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        let mut card = object(&objects, 98);
+        set(
+            &mut card,
+            "/info/params/Profile/0/name",
+            json!("a2dp-sink-aac"),
+        );
+        observer.on_monitor(&[card], T + 5, false).unwrap();
+
+        let mut card = object(&objects, 98);
+        set(
+            &mut card,
+            "/info/params/Profile/0/name",
+            json!("a2dp-sink-sbc"),
+        );
+        observer.on_monitor(&[card], T + 6, false).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(
+            rows.len(),
+            1,
+            "the AAC deviation is one row; the return to SBC is the repair; rows: {rows:#?}"
+        );
+        let row = only(&rows, kind::PROFILE_CHANGE);
+        assert_eq!(row.profile_before.as_deref(), Some("a2dp-sink-sbc"));
+        assert_eq!(row.profile_after.as_deref(), Some("a2dp-sink-aac"));
+    }
+
+    #[test]
+    fn a_codec_restore_keeps_the_deviation_codec() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        let mut sink = object(&objects, 94);
+        set(&mut sink, "/info/props/api.bluez5.codec", json!("aac"));
+        observer.on_monitor(&[sink], T + 5, false).unwrap();
+
+        let mut sink = object(&objects, 94);
+        set(&mut sink, "/info/props/api.bluez5.codec", json!("sbc"));
+        observer.on_monitor(&[sink], T + 6, false).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(rows.len(), 1, "rows: {rows:#?}");
+        let row = only(&rows, kind::CODEC_CHANGE);
+        assert_eq!(
+            row.codec.as_deref(),
+            Some("aac"),
+            "the row must keep the codec that was a deviation; rows: {rows:#?}"
+        );
+        assert_eq!(row.detail.as_deref(), Some("codec sbc -> aac"));
+    }
+
+    #[test]
+    fn an_aac_split_two_seconds_apart_is_one_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        let mut card = object(&objects, 98);
+        set(
+            &mut card,
+            "/info/params/Profile/0/name",
+            json!("a2dp-sink-aac"),
+        );
+        observer.on_monitor(&[card], T + 5, false).unwrap();
+
+        let mut sink = object(&objects, 94);
+        set(&mut sink, "/info/props/api.bluez5.codec", json!("aac"));
+        observer.on_monitor(&[sink], T + 7, false).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(
+            rows.len(),
+            1,
+            "one AAC selection must be one row; rows: {rows:#?}"
+        );
+        let row = only(&rows, kind::PROFILE_CHANGE);
+        assert_eq!(row.profile_after.as_deref(), Some("a2dp-sink-aac"));
+        assert_eq!(row.codec.as_deref(), Some("aac"));
+    }
+
+    #[test]
+    fn an_aac_split_reverse_two_seconds_apart_is_one_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        let mut sink = object(&objects, 94);
+        set(&mut sink, "/info/props/api.bluez5.codec", json!("aac"));
+        observer.on_monitor(&[sink], T + 5, false).unwrap();
+
+        let mut card = object(&objects, 98);
+        set(
+            &mut card,
+            "/info/params/Profile/0/name",
+            json!("a2dp-sink-aac"),
+        );
+        observer.on_monitor(&[card], T + 7, false).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(
+            rows.len(),
+            1,
+            "one AAC selection must be one row; rows: {rows:#?}"
+        );
+        let row = only(&rows, kind::PROFILE_CHANGE);
+        assert_eq!(row.profile_after.as_deref(), Some("a2dp-sink-aac"));
         assert_eq!(row.codec.as_deref(), Some("aac"));
     }
 

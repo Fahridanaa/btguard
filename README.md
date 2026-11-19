@@ -117,8 +117,8 @@ A row is recorded only for a real deviation:
 
 | Kind | When |
 |---|---|
-| `profile-change` | A connected card changes profile. A change to `off` is a teardown; it makes a row only if the card stays connected and silent for the whole window. |
-| `codec-change` | The codec of a card's sink or source changes while no profile row covers it. A codec update within one second of a profile row folds into that row. |
+| `profile-change` | A connected card changes profile. A change to `off` is a teardown; it makes a row only if the card stays connected and silent for the whole window. A return to `a2dp-sink-sbc` is a repair, not a deviation, and makes no row. |
+| `codec-change` | The codec of a card's sink or source changes while no profile row covers it. A codec update within one second of a profile row folds into that row; an AAC profile and codec update fold within two seconds, in either order. A return to `sbc` is a repair and makes no row. |
 | `transport-failure` | A WirePlumber line contains `Failure in Bluetooth audio transport` while the card stays connected. The row waits for the teardown window. |
 | `sco-orphan` | A kernel line contains `SCO packet for unknown connection handle` while the card stays connected. |
 | `balance-drift` | A stream on the earbud sink was corrected (left at least 6 dB below right) and the correction dropped by at least 3 dB, including a full loss. |
@@ -130,8 +130,10 @@ connected makes one row after the window.
 
 **One row per deviation.** A profile change and a transport failure within one
 second are one row, not two. An AAC selection that arrives as a card update
-and then a sink codec update is one row, with the new codec filled in. A burst
-of journal lines that crosses a second boundary is one row.
+and then a sink codec update is one row, with the new codec filled in, even
+when the updates are two seconds apart. A restore to the target profile or
+codec is the repair of a deviation, not a second deviation. A burst of journal
+lines that crosses a second boundary is one row.
 
 **Journal window.** The watcher keeps the last 10 seconds of relevant journal
 lines. A line within one second of a row is attached to it, before or after the
