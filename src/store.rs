@@ -1,7 +1,9 @@
 //! SQLite incident store.
 //!
-//! One table holds every incident. A row is a time, a kind, the profile and
-//! codec around it, and the journal lines from the same second.
+//! The `incidents` table holds every row: a time, a kind, the profile and
+//! codec around it, and the journal lines from the same second. The
+//! `pending_incidents` table holds an episode until its window closes, so a
+//! watcher crash does not lose it.
 
 use std::path::Path;
 

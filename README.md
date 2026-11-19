@@ -184,7 +184,9 @@ the card stays connected records one row; see
 
 ## The incident table
 
-`src/store.rs` owns the schema. Version 1 is one table:
+`src/store.rs` owns the schema. Version 2 keeps two tables: `incidents` for
+the rows, and `pending_incidents` for episodes inside their window. The
+`incidents` table is:
 
 | Column | Meaning |
 |---|---|
