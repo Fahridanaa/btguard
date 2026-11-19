@@ -145,11 +145,14 @@ an audio profile, no row; if it stays off, one `profile-change` row. The first
 array of a watcher start is the baseline; a full array after a restart is
 reconciled against the old graph, so the restart itself does not invent rows.
 
-**Restarts.** If `pw-dump` or `journalctl` stops, the watcher restarts it. A
-new `pw-dump` full array is reconciled against the old graph. `journalctl`
-resumes from `$XDG_STATE_HOME/bt-audio-guard/journal.cursor`. If the cursor is
-rejected, it starts at the live tail and logs why. A lock file stops a second
-`btguard watch` from double-recording.
+**Restarts.** If `pw-dump` or `journalctl` stops, the watcher kills the old
+child and starts it again. A child that lives 2 s or less is retried after 1, 2,
+4, then 8 s, and the watcher gives up after five such failures in a row. A new
+`pw-dump` full array is reconciled against the old graph. `journalctl` resumes
+from `$XDG_STATE_HOME/bt-audio-guard/journal.cursor`. The cursor is dropped and
+the watcher starts at the live tail only when `journalctl` reports that it
+cannot seek to the cursor; a transient failure keeps it. A lock file stops a
+second `btguard watch` from double-recording.
 
 **Balance has a limit.** A stream that arrives flat and never receives the
 correction is not a row. That condition needs a timer, and this observer does

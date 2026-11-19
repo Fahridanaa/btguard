@@ -144,6 +144,19 @@ fn wait_for_message(state: &Path, needle: &str, timeout: Duration) -> Vec<(Strin
     }
 }
 
+fn wait_for_lines(path: &Path, count: usize, timeout: Duration) -> Vec<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let lines: Vec<String> = fs::read_to_string(path)
+            .map(|text| text.lines().map(str::to_owned).collect())
+            .unwrap_or_default();
+        if lines.len() >= count || Instant::now() >= deadline {
+            return lines;
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
 const MONITOR_THAT_DIES_ONCE: &str = r#"#!/bin/bash
 dir="${BTGUARD_FAKE_DIR:?}"
 echo "pw-dump $*" >> "$dir/pw-dump.args"
@@ -191,6 +204,37 @@ fi
 
 const JOURNAL_THAT_STAYS: &str = r#"#!/bin/bash
 sleep 60
+"#;
+
+const MONITOR_MALFORMED_THEN_SLEEPS: &str = r#"#!/bin/bash
+dir="${BTGUARD_FAKE_DIR:?}"
+echo "pw-dump $*" >> "$dir/pw-dump.args"
+printf '[{"id":98,}]\n'
+sleep 60
+"#;
+
+const MONITOR_THAT_EXITS_AT_ONCE: &str = r#"#!/bin/bash
+dir="${BTGUARD_FAKE_DIR:?}"
+date +%s%N >> "$dir/pw-dump.starts"
+exit 1
+"#;
+
+const JOURNAL_TRANSIENT_THEN_STAYS: &str = r#"#!/bin/bash
+dir="${BTGUARD_FAKE_DIR:?}"
+echo "journalctl $*" >> "$dir/journalctl.args"
+n=$(wc -l < "$dir/journalctl.args")
+if [ "$n" -ge 2 ]; then
+    sleep 60
+fi
+sleep 0.2
+exit 1
+"#;
+
+const JOURNAL_REJECTS_CURSOR: &str = r#"#!/bin/bash
+dir="${BTGUARD_FAKE_DIR:?}"
+echo "journalctl $*" >> "$dir/journalctl.args"
+echo "Failed to seek to cursor: Invalid argument" >&2
+exit 1
 "#;
 
 #[test]
@@ -268,5 +312,99 @@ fn a_second_watcher_is_refused() {
     assert!(!output.status.success(), "the second watcher must fail");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("already running"), "stderr: {stderr}");
+    drop(dir);
+}
+
+#[test]
+fn a_malformed_monitor_array_does_not_block_the_restart() {
+    let (dir, bin, state, fake) = setup(MONITOR_MALFORMED_THEN_SLEEPS, JOURNAL_THAT_STAYS);
+    let mut child = spawn_watcher(&bin, &state, &fake);
+
+    let args = wait_for_lines(&fake.join("pw-dump.args"), 2, Duration::from_secs(5));
+    let running = matches!(child.child.try_wait(), Ok(None));
+    stop(child);
+
+    if args.len() < 2 || !running {
+        let log = fs::read_to_string(fake.join("watcher.log")).unwrap_or_default();
+        panic!("pw-dump starts: {args:#?}; watcher alive: {running}; log:\n{log}");
+    }
+    drop(dir);
+}
+
+#[test]
+fn a_child_that_exits_at_once_is_restarted_with_backoff() {
+    let (dir, bin, state, fake) = setup(MONITOR_THAT_EXITS_AT_ONCE, JOURNAL_THAT_STAYS);
+    let child = spawn_watcher(&bin, &state, &fake);
+
+    let starts = wait_for_lines(&fake.join("pw-dump.starts"), 3, Duration::from_secs(7));
+    stop(child);
+
+    let stamps: Vec<u64> = starts
+        .iter()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect();
+    if stamps.len() < 3 {
+        let log = fs::read_to_string(fake.join("watcher.log")).unwrap_or_default();
+        panic!("starts: {starts:#?}; watcher log:\n{log}");
+    }
+    let gaps: Vec<u64> = stamps.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(
+        gaps.iter().take(2).all(|gap| *gap >= 800_000_000),
+        "starts were not backed off: {starts:#?}"
+    );
+    drop(dir);
+}
+
+#[test]
+fn a_transient_journal_failure_keeps_the_cursor() {
+    let (dir, bin, state, fake) = setup(MONITOR_THAT_STAYS, JOURNAL_TRANSIENT_THEN_STAYS);
+    let cursor = state.join("bt-audio-guard/journal.cursor");
+    fs::create_dir_all(cursor.parent().expect("cursor parent")).expect("cursor dir");
+    fs::write(&cursor, "s=test;i=1").expect("write the cursor");
+
+    let child = spawn_watcher(&bin, &state, &fake);
+    let args = wait_for_lines(&fake.join("journalctl.args"), 2, Duration::from_secs(6));
+    stop(child);
+
+    if args.len() < 2 {
+        let log = fs::read_to_string(fake.join("watcher.log")).unwrap_or_default();
+        panic!("journalctl starts: {args:#?}; watcher log:\n{log}");
+    }
+    assert!(
+        args[1].contains("--after-cursor=s=test;i=1"),
+        "a transient failure dropped the cursor: {args:#?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&cursor).unwrap_or_default().trim(),
+        "s=test;i=1",
+        "a transient failure removed the cursor file"
+    );
+    drop(dir);
+}
+
+#[test]
+fn a_rejected_journal_cursor_is_dropped() {
+    let (dir, bin, state, fake) = setup(MONITOR_THAT_STAYS, JOURNAL_REJECTS_CURSOR);
+    let cursor = state.join("bt-audio-guard/journal.cursor");
+    fs::create_dir_all(cursor.parent().expect("cursor parent")).expect("cursor dir");
+    fs::write(&cursor, "s=test;i=1").expect("write the cursor");
+
+    let child = spawn_watcher(&bin, &state, &fake);
+    let args = wait_for_lines(&fake.join("journalctl.args"), 2, Duration::from_secs(6));
+    stop(child);
+
+    if args.len() < 2 {
+        let log = fs::read_to_string(fake.join("watcher.log")).unwrap_or_default();
+        panic!("journalctl starts: {args:#?}; watcher log:\n{log}");
+    }
+    assert!(
+        args[0].contains("--after-cursor=s=test;i=1"),
+        "the first start did not use the cursor: {args:#?}"
+    );
+    assert!(
+        !args[1].contains("--after-cursor") && args[1].contains("-n 0"),
+        "a rejected cursor was not dropped: {args:#?}"
+    );
+    assert!(!cursor.exists(), "the rejected cursor file is still there");
     drop(dir);
 }
