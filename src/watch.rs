@@ -1031,9 +1031,9 @@ impl<'a> Observer<'a> {
             self.start_off_pending(&card, at_unix)?;
         }
         for id in off_ended {
-            // A return to audio must cancel the episode anywhere inside the
-            // pending window, or a return at the deadline writes an off row.
-            self.cancel_pending_within(id, at_unix, PENDING_SECONDS)?;
+            // A return to audio cancels the off episode, not a pending row
+            // that a journal line already proved.
+            self.cancel_off_pending(id, at_unix)?;
         }
 
         let after = self.card_states();
@@ -1709,6 +1709,12 @@ impl<'a> Observer<'a> {
         self.cancel_matching(card_id, at_unix, CONTEXT_SECONDS, true)
     }
 
+    /// A return to audio cancels the off episode anywhere inside the pending
+    /// window, but it keeps a row that a journal line already proved.
+    fn cancel_off_pending(&mut self, card_id: u64, at_unix: i64) -> Result<()> {
+        self.cancel_matching(card_id, at_unix, PENDING_SECONDS, true)
+    }
+
     fn cancel_matching(
         &mut self,
         card_id: u64,
@@ -2358,6 +2364,27 @@ mod tests {
                 .unwrap()
                 .contains("Failure in Bluetooth audio transport")
         );
+    }
+
+    #[test]
+    fn a_transport_failure_survives_an_off_return() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 5))
+            .unwrap();
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 6, false).unwrap();
+        observer
+            .on_monitor(&[object(&objects, 98)], T + 7, false)
+            .unwrap();
+        observer.flush_pending(T + 8).unwrap();
+
+        let row = only(&recorded(&store), kind::TRANSPORT_FAILURE);
+        assert_eq!(row.at_unix, T + 5);
     }
 
     #[test]
