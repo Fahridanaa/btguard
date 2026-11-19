@@ -119,13 +119,15 @@ A row is recorded only for a real deviation:
 |---|---|
 | `profile-change` | A connected card changes profile. A change to `off` is a teardown; it makes a row only if the card stays connected and silent for the whole window. A return to `a2dp-sink-sbc` is a repair, not a deviation, and makes no row. |
 | `codec-change` | The codec of a card's sink or source changes while no profile row covers it. A codec update within one second of a profile row folds into that row; an AAC profile and codec update fold within two seconds, in either order. A return to `sbc` is a repair and makes no row. |
-| `transport-failure` | A WirePlumber line contains `Failure in Bluetooth audio transport` while the card stays connected. The row waits for the teardown window. |
-| `sco-orphan` | A kernel line contains `SCO packet for unknown connection handle` while the card stays connected. |
+| `transport-failure` | A WirePlumber line contains `Failure in Bluetooth audio transport` while the card is connected. The row waits for the teardown window and survives a disconnect in it. |
+| `sco-orphan` | A kernel line contains `SCO packet for unknown connection handle` while the card is connected. The row waits for the teardown window and survives a disconnect in it. |
 | `balance-drift` | A stream on the earbud sink was corrected (left at least 6 dB below right) and the correction dropped by at least 3 dB, including a full loss. |
 
-A normal disconnect makes no row. It cancels a pending episode that started
-within one second. A transport or SCO line in that window is part of the
-teardown and makes no row. A real transport failure while the card stays
+A normal disconnect makes no row. It cancels a pending off or teardown
+episode that started within one second. A transport or SCO line that joins
+that off episode is part of the teardown and makes no row. A transport or SCO
+line while the card is connected is evidence: its row survives a disconnect
+or a `pw-dump` restart in that window. A real failure while the card stays
 connected makes one row after the window.
 
 **One row per deviation.** A profile change and a transport failure within one
@@ -151,8 +153,10 @@ child and starts it again. A child that lives 2 s or less is retried after 1, 2,
 `pw-dump` full array is reconciled against the old graph. `journalctl` resumes
 from `$XDG_STATE_HOME/bt-audio-guard/journal.cursor`. The cursor is dropped and
 the watcher starts at the live tail only when `journalctl` reports that it
-cannot seek to the cursor; a transient failure keeps it. A lock file stops a
-second `btguard watch` from double-recording.
+cannot seek to the cursor; a transient failure keeps it. A pending episode is
+saved in the store before the cursor advances, so a watcher crash or restart
+inside the teardown window still writes its row. A lock file stops a second
+`btguard watch` from double-recording.
 
 **Balance has a limit.** A stream that arrives flat and never receives the
 correction is not a row. That condition needs a timer, and this observer does
@@ -196,8 +200,10 @@ the card stays connected records one row; see
 A normal disconnect is not a kind and not a row. It is a transition.
 
 The database is `$XDG_STATE_HOME/bt-audio-guard/incidents.db`, or
-`~/.local/state/bt-audio-guard/incidents.db`. It uses WAL mode. The watcher
-keeps `journal.cursor` and `watch.lock` beside it.
+`~/.local/state/bt-audio-guard/incidents.db`. It uses WAL mode. The
+`pending_incidents` table holds an episode until its window closes; the
+`incidents` table holds only rows that survived the window. The watcher keeps
+`journal.cursor` and `watch.lock` beside the database.
 
 ## Field notes
 
@@ -225,14 +231,16 @@ These are measured on this machine, not assumed.
   follows `bluetoothd` and the kernel cannot see it. The SCO line is a kernel
   line: `Bluetooth: hci0: SCO packet for unknown connection handle N`.
 - **A normal disconnect is not a row.** The card reports `off` and then leaves
-  the graph. The watcher cancels a pending episode that started within one
-  second, so the `off` profile and the teardown transport lines make no row. A
-  transport line while the card stays connected makes one row.
+  the graph. The watcher cancels a pending off or teardown episode that started
+  within one second, so the `off` profile and the teardown transport lines make
+  no row. A transport or SCO line while the card is connected is evidence: the
+  row survives a disconnect or a `pw-dump` restart in the window.
 - **`journalctl --after-cursor` resumes a gap.** On 2026-11-19 a cursor from
   the current journal replayed a line written after the follower started. The
   watcher saves `__CURSOR` after every relevant line and restarts `journalctl`
   with `--after-cursor`. Without it, a 3 s service restart loses the lines in
-  the gap.
+  the gap. A pending episode is saved before the cursor moves, so the restart
+  still writes the row.
 - **A card removed without `api.bluez5.connection` is still handled.** The
   property is optional. A present card with no value is treated as connected
   or unknown; the removal is recognized and cancels a pending episode. A

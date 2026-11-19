@@ -157,6 +157,22 @@ fn wait_for_lines(path: &Path, count: usize, timeout: Duration) -> Vec<String> {
     }
 }
 
+fn pending_now(state: &Path) -> i64 {
+    let path = db_path(state);
+    if !path.exists() {
+        return 0;
+    }
+    let conn = match Connection::open(&path) {
+        Ok(conn) => conn,
+        Err(_) => return 0,
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    conn.query_row("SELECT COUNT(*) FROM pending_incidents", [], |row| {
+        row.get(0)
+    })
+    .unwrap_or(0)
+}
+
 const MONITOR_THAT_DIES_ONCE: &str = r#"#!/bin/bash
 dir="${BTGUARD_FAKE_DIR:?}"
 echo "pw-dump $*" >> "$dir/pw-dump.args"
@@ -237,6 +253,21 @@ echo "Failed to seek to cursor: Invalid argument" >&2
 exit 1
 "#;
 
+// Emit one transport line three seconds in the future, so the 2 s pending
+// window stays open long enough for the test to kill the watcher. A restart
+// with the saved cursor must not replay the line.
+const JOURNAL_THAT_WAITS_FOR_THE_DEADLINE: &str = r#"#!/bin/bash
+dir="${BTGUARD_FAKE_DIR:?}"
+echo "journalctl $*" >> "$dir/journalctl.args"
+if printf '%s\n' "$@" | grep -q -- '--after-cursor='; then
+    sleep 60
+fi
+sleep 0.5
+ts=$(( ($(date +%s) + 3) * 1000000 ))
+printf '{"__REALTIME_TIMESTAMP":"%s","SYSLOG_IDENTIFIER":"wireplumber","__CURSOR":"s=test;i=1","MESSAGE":"spa.bluez5: Failure in Bluetooth audio transport /org/bluez/hci0/dev_1C_0A_E0_A3_E2_D0/sep1/fd0 FIRST"}\n' "$ts"
+sleep 60
+"#;
+
 #[test]
 fn a_dying_pw_dump_is_restarted_and_the_transport_line_is_recorded() {
     let (dir, bin, state, fake) = setup(MONITOR_THAT_DIES_ONCE, JOURNAL_ONE_LINE_THEN_STAYS);
@@ -285,6 +316,60 @@ fn a_dying_journal_is_restarted_from_the_saved_cursor() {
     let cursor =
         fs::read_to_string(state.join("bt-audio-guard/journal.cursor")).expect("the saved cursor");
     assert_eq!(cursor.trim(), "s=test;i=2");
+    drop(dir);
+}
+
+#[test]
+fn a_crash_inside_the_pending_window_keeps_the_transport_row() {
+    let (dir, bin, state, fake) = setup(MONITOR_THAT_STAYS, JOURNAL_THAT_WAITS_FOR_THE_DEADLINE);
+    let first = spawn_watcher(&bin, &state, &fake);
+
+    let cursor_path = state.join("bt-audio-guard/journal.cursor");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut cursor = String::new();
+    while Instant::now() < deadline {
+        cursor = fs::read_to_string(&cursor_path).unwrap_or_default();
+        if cursor.trim() == "s=test;i=1" {
+            break;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    if cursor.trim() != "s=test;i=1" {
+        let log = fs::read_to_string(fake.join("watcher.log")).unwrap_or_default();
+        panic!("the cursor did not advance; watcher log:\n{log}");
+    }
+    assert_eq!(
+        pending_now(&state),
+        1,
+        "the pending row must be durable before the cursor advances"
+    );
+    assert!(
+        rows_now(&state).is_empty(),
+        "the incident must still be pending when the watcher crashes"
+    );
+
+    // SIGKILL: no flush, no shutdown, just a dead watcher.
+    drop(first);
+    assert_eq!(
+        pending_now(&state),
+        1,
+        "the pending row must survive the crash"
+    );
+
+    let second = spawn_watcher(&bin, &state, &fake);
+    let rows = wait_for_message(&state, "FIRST", Duration::from_secs(15));
+    stop(second);
+
+    if rows.len() != 1 {
+        let log = fs::read_to_string(fake.join("watcher.log")).unwrap_or_default();
+        panic!("rows: {rows:#?}; watcher log:\n{log}");
+    }
+    assert_eq!(rows[0].0, "transport-failure");
+    let args = fs::read_to_string(fake.join("journalctl.args")).expect("journalctl args");
+    assert!(
+        args.contains("--after-cursor=s=test;i=1"),
+        "the restart must resume after the trigger line: {args}"
+    );
     drop(dir);
 }
 

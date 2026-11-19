@@ -11,7 +11,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use crate::paths;
 
 /// Bump this when the schema changes, and add the migration below.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS incidents (
@@ -43,6 +43,26 @@ const V1_COLUMNS: [(&str, Affinity, bool); 9] = [
     ("journal", Affinity::Text, false),
 ];
 
+/// A pending episode must survive a watcher crash inside its teardown
+/// window. The unique key makes a replayed journal line idempotent.
+const SCHEMA_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS pending_incidents (
+    id             INTEGER PRIMARY KEY,
+    card_id        INTEGER NOT NULL,
+    at_unix        INTEGER NOT NULL,
+    kind           TEXT    NOT NULL,
+    device         TEXT,
+    profile_before TEXT,
+    profile_after  TEXT,
+    codec          TEXT,
+    detail         TEXT,
+    journal        TEXT,
+    deadline       INTEGER NOT NULL,
+    from_journal   INTEGER NOT NULL,
+    UNIQUE(card_id, at_unix, kind)
+);
+"#;
+
 /// The incident kinds this tool records. Keep the list in sync with the README.
 pub mod kind {
     pub const TRANSPORT_FAILURE: &str = "transport-failure";
@@ -63,6 +83,16 @@ pub struct Incident {
     pub codec: Option<String>,
     pub detail: Option<String>,
     pub journal: Option<String>,
+}
+
+/// A pending episode, kept in the store until its teardown window closes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRow {
+    pub id: i64,
+    pub card_id: u64,
+    pub deadline: i64,
+    pub from_journal: bool,
+    pub incident: Incident,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,15 +173,18 @@ enum IncidentsTable {
     WrongShape,
 }
 
-/// Bring the database to the version 1 schema.
+/// Bring the database to the current schema version.
 ///
 /// A table that cannot serve the version 1 contract is never dropped. It is
 /// renamed and left beside the new table, so its rows stay available for
-/// recovery. The version itself does not change: the target schema is still 1.
+/// recovery. A version 1 database gains the pending table in the same step.
 fn prepare_schema(conn: &mut Connection, path: &Path) -> Result<()> {
     let version = user_version(conn)?;
     check_schema_version(path, version)?;
-    if version == SCHEMA_VERSION && incidents_table(conn)? == IncidentsTable::V1 {
+    if version == SCHEMA_VERSION
+        && incidents_table(conn)? == IncidentsTable::V1
+        && table_exists(conn, "pending_incidents")?
+    {
         return Ok(());
     }
 
@@ -174,6 +207,9 @@ fn prepare_schema(conn: &mut Connection, path: &Path) -> Result<()> {
     transaction
         .execute_batch(SCHEMA_V1)
         .context("create the incident schema")?;
+    transaction
+        .execute_batch(SCHEMA_V2)
+        .context("create the pending incident schema")?;
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction
         .commit()
@@ -183,6 +219,17 @@ fn prepare_schema(conn: &mut Connection, path: &Path) -> Result<()> {
 
 fn user_version(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM sqlite_master
+             WHERE type = 'table' AND name = ?1 COLLATE NOCASE
+         )",
+        params![name],
+        |row| row.get(0),
+    )?)
 }
 
 fn check_schema_version(path: &Path, version: i64) -> Result<()> {
@@ -349,6 +396,115 @@ impl Store {
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Persist a pending episode before its source line advances the journal
+    /// cursor. The unique key makes a replayed line update the same row.
+    pub fn save_pending(
+        &self,
+        card_id: u64,
+        deadline: i64,
+        from_journal: bool,
+        incident: &Incident,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO pending_incidents
+                 (card_id, at_unix, kind, device, profile_before, profile_after,
+                  codec, detail, journal, deadline, from_journal)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(card_id, at_unix, kind) DO UPDATE SET
+                 device = excluded.device,
+                 profile_before = excluded.profile_before,
+                 profile_after = excluded.profile_after,
+                 codec = excluded.codec,
+                 detail = excluded.detail,
+                 journal = excluded.journal,
+                 deadline = excluded.deadline,
+                 from_journal = excluded.from_journal",
+            params![
+                card_id as i64,
+                incident.at_unix,
+                incident.kind,
+                incident.device,
+                incident.profile_before,
+                incident.profile_after,
+                incident.codec,
+                incident.detail,
+                incident.journal,
+                deadline,
+                from_journal,
+            ],
+        )?;
+        let id = self.conn.query_row(
+            "SELECT id FROM pending_incidents
+             WHERE card_id = ?1 AND at_unix = ?2 AND kind = ?3",
+            params![card_id as i64, incident.at_unix, incident.kind],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    /// Drop a pending episode that a normal teardown canceled.
+    pub fn drop_pending(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM pending_incidents WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Move a pending episode into the incident log in one transaction, so a
+    /// crash leaves either the pending row or the incident row, never both and
+    /// never neither.
+    pub fn promote_pending(&self, id: i64, incident: &Incident) -> Result<i64> {
+        let transaction = self.conn.unchecked_transaction()?;
+        transaction.execute(
+            "INSERT INTO incidents
+                 (at_unix, kind, device, profile_before, profile_after, codec, detail, journal)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                incident.at_unix,
+                incident.kind,
+                incident.device,
+                incident.profile_before,
+                incident.profile_after,
+                incident.codec,
+                incident.detail,
+                incident.journal,
+            ],
+        )?;
+        let incident_id = transaction.last_insert_rowid();
+        transaction.execute("DELETE FROM pending_incidents WHERE id = ?1", [id])?;
+        transaction.commit()?;
+        Ok(incident_id)
+    }
+
+    /// Pending episodes left by a previous watcher.
+    pub fn load_pending(&self) -> Result<Vec<PendingRow>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, card_id, deadline, from_journal,
+                    at_unix, kind, device, profile_before, profile_after,
+                    codec, detail, journal
+             FROM pending_incidents
+             ORDER BY at_unix, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(PendingRow {
+                id: row.get(0)?,
+                card_id: row.get::<_, i64>(1)? as u64,
+                deadline: row.get(2)?,
+                from_journal: row.get(3)?,
+                incident: Incident {
+                    at_unix: row.get(4)?,
+                    kind: row.get(5)?,
+                    device: row.get(6)?,
+                    profile_before: row.get(7)?,
+                    profile_after: row.get(8)?,
+                    codec: row.get(9)?,
+                    detail: row.get(10)?,
+                    journal: row.get(11)?,
+                },
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Add one journal line to an incident that is already recorded. The
@@ -601,6 +757,32 @@ mod tests {
     }
 
     #[test]
+    fn a_v1_store_upgrades_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("incidents.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO incidents (at_unix, kind) VALUES (1, 'transport-failure')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).expect("upgrade the store");
+        assert_eq!(store.summary().unwrap().total, 1);
+        assert!(store.load_pending().unwrap().is_empty());
+
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+    }
+
+    #[test]
     fn a_wrong_shape_table_is_moved_aside() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("incidents.db");
@@ -726,6 +908,50 @@ mod tests {
             .query_row("SELECT id FROM incidents_legacy_2", [], |row| row.get(0))
             .expect("the wrong-shape rows moved to the next free name");
         assert_eq!(moved, 7);
+    }
+
+    #[test]
+    fn a_pending_row_survives_a_reopen_and_promotes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("incidents.db");
+        let pending = sample(1_700_000_000, kind::TRANSPORT_FAILURE);
+        {
+            let store = Store::open(&path).unwrap();
+            let id = store
+                .save_pending(98, 1_700_000_002, true, &pending)
+                .unwrap();
+            assert!(id > 0);
+        }
+
+        let store = Store::open(&path).unwrap();
+        let rows = store.load_pending().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].card_id, 98);
+        assert!(rows[0].from_journal);
+        assert_eq!(rows[0].incident, pending);
+
+        let id = store
+            .promote_pending(rows[0].id, &rows[0].incident)
+            .unwrap();
+        assert!(id > 0);
+        assert!(store.load_pending().unwrap().is_empty());
+        assert_eq!(store.since(0, 10).unwrap(), vec![pending]);
+    }
+
+    #[test]
+    fn saving_the_same_pending_line_twice_updates_one_row() {
+        let (_dir, store) = store();
+        let pending = sample(1_700_000_000, kind::TRANSPORT_FAILURE);
+
+        let first = store
+            .save_pending(98, 1_700_000_002, true, &pending)
+            .unwrap();
+        let second = store
+            .save_pending(98, 1_700_000_002, true, &pending)
+            .unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(store.load_pending().unwrap().len(), 1);
     }
 
     #[test]
