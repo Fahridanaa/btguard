@@ -1703,10 +1703,11 @@ impl<'a> Observer<'a> {
         self.cancel_matching(card_id, at_unix, window, false)
     }
 
-    /// A disconnect cancels a teardown episode, but it keeps a record that a
-    /// journal line already proved. The model's `Disconnect` leaves it pending.
+    /// A disconnect cancels a teardown episode anywhere inside the pending
+    /// window, but it keeps a record that a journal line already proved. The
+    /// model's `Disconnect` leaves it pending.
     fn cancel_teardown_pending(&mut self, card_id: u64, at_unix: i64) -> Result<()> {
-        self.cancel_matching(card_id, at_unix, CONTEXT_SECONDS, true)
+        self.cancel_matching(card_id, at_unix, PENDING_SECONDS, true)
     }
 
     /// A return to audio cancels the off episode anywhere inside the pending
@@ -2866,6 +2867,28 @@ mod tests {
         observer.flush_pending(T + 8).unwrap();
 
         assert!(recorded(&store).is_empty());
+    }
+
+    #[test]
+    fn off_then_disconnect_at_the_pending_deadline_is_not_a_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 5, false).unwrap();
+        remove(&mut observer, 98, T + 7);
+        observer.flush_pending(T + 8).unwrap();
+
+        assert!(
+            recorded(&store).is_empty(),
+            "a disconnect at the pending deadline must cancel the off row"
+        );
+        assert!(
+            store.load_pending().unwrap().is_empty(),
+            "a canceled off episode must not survive a restart"
+        );
     }
 
     #[test]
