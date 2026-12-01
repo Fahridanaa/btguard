@@ -38,11 +38,9 @@ const PENDING_SECONDS: i64 = 2;
 /// deviation, so it writes no row.
 const TARGET_PROFILE: &str = "a2dp-sink-sbc";
 const TARGET_CODEC: &str = "sbc";
-/// An AAC selection can arrive as a profile change and a codec change, in
+/// A profile selection can arrive as a profile change and a codec change, in
 /// either order. Fold the two within the same window a pending episode waits.
-const AAC_PROFILE: &str = "a2dp-sink-aac";
-const AAC_CODEC: &str = "aac";
-const AAC_FOLD_SECONDS: i64 = PENDING_SECONDS;
+const FOLD_SECONDS: i64 = PENDING_SECONDS;
 /// A stream that is at least this far below the right channel is corrected.
 const CORRECTED_DB: f64 = -6.0;
 /// A correction that moves toward flat by this much is a deviation.
@@ -1355,14 +1353,9 @@ impl<'a> Observer<'a> {
 
         self.cancel_pending(card_id, at_unix)?;
         let journal = self.context(at_unix);
-        let fold_seconds = if new.profile.as_deref() == Some(AAC_PROFILE) {
-            AAC_FOLD_SECONDS
-        } else {
-            CONTEXT_SECONDS
-        };
 
         if let Some(codec_row) = self
-            .recent_codec_row(card_id, at_unix, fold_seconds)
+            .recent_codec_row(card_id, at_unix, FOLD_SECONDS)
             .cloned()
         {
             self.store.promote_to_profile_change(
@@ -1442,13 +1435,7 @@ impl<'a> Observer<'a> {
             return Ok(());
         }
 
-        let fold_seconds = if codec == AAC_CODEC {
-            AAC_FOLD_SECONDS
-        } else {
-            CONTEXT_SECONDS
-        };
-
-        if let Some(profile_row) = self.recent_profile_row(card_id, at_unix, fold_seconds) {
+        if let Some(profile_row) = self.recent_profile_row(card_id, at_unix, FOLD_SECONDS) {
             self.store.update_codec(profile_row.id, codec)?;
             return Ok(());
         }
@@ -2834,6 +2821,64 @@ mod tests {
         let row = only(&rows, kind::PROFILE_CHANGE);
         assert_eq!(row.profile_after.as_deref(), Some("a2dp-sink-aac"));
         assert_eq!(row.codec.as_deref(), Some("aac"));
+    }
+
+    #[test]
+    fn an_hfp_profile_and_codec_two_seconds_apart_is_one_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        let mut card = object(&objects, 98);
+        set(
+            &mut card,
+            "/info/params/Profile/0/name",
+            json!("headset-head-unit"),
+        );
+        observer.on_monitor(&[card], T + 5, false).unwrap();
+
+        let mut sink = object(&objects, 94);
+        set(&mut sink, "/info/props/api.bluez5.codec", json!("cvsd"));
+        observer.on_monitor(&[sink], T + 7, false).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(
+            rows.len(),
+            1,
+            "one HFP selection must be one row; rows: {rows:#?}"
+        );
+        let row = only(&rows, kind::PROFILE_CHANGE);
+        assert_eq!(row.profile_after.as_deref(), Some("headset-head-unit"));
+        assert_eq!(row.codec.as_deref(), Some("cvsd"));
+    }
+
+    #[test]
+    fn an_hfp_split_reverse_two_seconds_apart_is_one_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        let mut sink = object(&objects, 94);
+        set(&mut sink, "/info/props/api.bluez5.codec", json!("cvsd"));
+        observer.on_monitor(&[sink], T + 5, false).unwrap();
+
+        let mut card = object(&objects, 98);
+        set(
+            &mut card,
+            "/info/params/Profile/0/name",
+            json!("headset-head-unit"),
+        );
+        observer.on_monitor(&[card], T + 7, false).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(
+            rows.len(),
+            1,
+            "one HFP selection must be one row; rows: {rows:#?}"
+        );
+        let row = only(&rows, kind::PROFILE_CHANGE);
+        assert_eq!(row.profile_after.as_deref(), Some("headset-head-unit"));
+        assert_eq!(row.codec.as_deref(), Some("cvsd"));
     }
 
     #[test]
