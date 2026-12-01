@@ -1547,7 +1547,7 @@ impl<'a> Observer<'a> {
 
             if !baseline
                 && let Some(card_id) = card_id
-                && !self.has_off_pending(card_id)
+                && !self.in_off_episode(card_id)
                 && !self.recent_disconnect(card_id, at_unix)
                 && let Some(old) = before.get(&node.id)
                 && let (Some(old_db), Some(new_db)) =
@@ -1712,13 +1712,16 @@ impl<'a> Observer<'a> {
             .any(|pending| pending.card_id == card_id && (pending.at_unix - at_unix).abs() <= 1)
     }
 
-    /// Only an off episode suppresses the balance check, because the card is
-    /// silent and the stream can lose its correction as part of the teardown.
-    /// A journal-proven transport or SCO row must not hide a balance drift.
-    fn has_off_pending(&self, card_id: u64) -> bool {
-        self.pending
-            .iter()
-            .any(|pending| pending.card_id == card_id && pending.is_off())
+    /// An off episode suppresses the balance check, because the card is silent
+    /// and the stream can lose its correction as part of the teardown. The
+    /// episode may still be pending or its row may already be written. A
+    /// journal-proven transport or SCO row must not hide a balance drift.
+    fn in_off_episode(&self, card_id: u64) -> bool {
+        self.off_rows.contains_key(&card_id)
+            || self
+                .pending
+                .iter()
+                .any(|pending| pending.card_id == card_id && pending.is_off())
     }
 
     /// Attach a transport line to the off episode of a card that is still
@@ -3361,6 +3364,32 @@ mod tests {
             Some("bluez_card.1C_0A_E0_A3_E2_D0")
         );
         assert!(drift.detail.as_deref().unwrap().contains("was lost"));
+    }
+
+    #[test]
+    fn a_balance_drift_after_an_off_row_is_not_a_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_STREAMS, T);
+        let objects = dump(WITH_STREAMS);
+
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 5, false).unwrap();
+        observer.flush_pending(T + 7).unwrap();
+        assert_eq!(recorded(&store).len(), 1, "the off row is written");
+
+        let mut meiro = object(&objects, 74);
+        set(
+            &mut meiro,
+            "/info/params/Props/0/channelVolumes",
+            json!([1.0, 1.0]),
+        );
+        observer.on_monitor(&[meiro], T + 8, false).unwrap();
+        observer.flush_pending(T + 10).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(rows.len(), 1, "rows: {rows:#?}");
+        assert_eq!(count(&rows, kind::BALANCE_DRIFT), 0);
     }
 
     #[test]
