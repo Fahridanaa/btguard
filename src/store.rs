@@ -45,6 +45,24 @@ const V1_COLUMNS: [(&str, Affinity, bool); 9] = [
     ("journal", Affinity::Text, false),
 ];
 
+/// The columns version 2 expects for `pending_incidents`, with the type
+/// affinity SQLite must report and whether the column rejects NULL. `id` is
+/// checked separately: it must stay the `INTEGER PRIMARY KEY` rowid alias.
+const PENDING_COLUMNS: [(&str, Affinity, bool); 12] = [
+    ("id", Affinity::Integer, false),
+    ("card_id", Affinity::Integer, true),
+    ("at_unix", Affinity::Integer, true),
+    ("kind", Affinity::Text, true),
+    ("device", Affinity::Text, false),
+    ("profile_before", Affinity::Text, false),
+    ("profile_after", Affinity::Text, false),
+    ("codec", Affinity::Text, false),
+    ("detail", Affinity::Text, false),
+    ("journal", Affinity::Text, false),
+    ("deadline", Affinity::Integer, true),
+    ("from_journal", Affinity::Integer, true),
+];
+
 /// A pending episode must survive a watcher crash inside its teardown
 /// window. The unique key makes a replayed journal line idempotent.
 const SCHEMA_V2: &str = r#"
@@ -175,17 +193,24 @@ enum IncidentsTable {
     WrongShape,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingTable {
+    Missing,
+    V2,
+    WrongShape,
+}
+
 /// Bring the database to the current schema version.
 ///
-/// A table that cannot serve the version 1 contract is never dropped. It is
-/// renamed and left beside the new table, so its rows stay available for
-/// recovery. A version 1 database gains the pending table in the same step.
+/// A table that cannot serve its contract is never dropped. It is renamed and
+/// left beside the new table, so its rows stay available for recovery. A
+/// version 1 database gains the pending table in the same step.
 fn prepare_schema(conn: &mut Connection, path: &Path) -> Result<()> {
     let version = user_version(conn)?;
     check_schema_version(path, version)?;
     if version == SCHEMA_VERSION
         && incidents_table(conn)? == IncidentsTable::V1
-        && table_exists(conn, "pending_incidents")?
+        && pending_table(conn)? == PendingTable::V2
     {
         return Ok(());
     }
@@ -205,6 +230,12 @@ fn prepare_schema(conn: &mut Connection, path: &Path) -> Result<()> {
             "btguard: the incidents table had an unexpected shape; moved it to {legacy} and kept its rows"
         );
     }
+    if pending_table(&transaction)? == PendingTable::WrongShape {
+        let legacy = quarantine_pending(&transaction)?;
+        eprintln!(
+            "btguard: the pending incidents table had an unexpected shape; moved it to {legacy} and kept its rows"
+        );
+    }
 
     transaction
         .execute_batch(SCHEMA_V1)
@@ -221,17 +252,6 @@ fn prepare_schema(conn: &mut Connection, path: &Path) -> Result<()> {
 
 fn user_version(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
-}
-
-fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM sqlite_master
-             WHERE type = 'table' AND name = ?1 COLLATE NOCASE
-         )",
-        params![name],
-        |row| row.get(0),
-    )?)
 }
 
 fn check_schema_version(path: &Path, version: i64) -> Result<()> {
@@ -256,7 +276,7 @@ fn incidents_table(conn: &Connection) -> Result<IncidentsTable> {
     match object_type.as_deref() {
         None => Ok(IncidentsTable::Missing),
         Some("table") => {
-            if columns_match_v1(conn)? {
+            if columns_match(conn, "incidents", &V1_COLUMNS)? {
                 Ok(IncidentsTable::V1)
             } else {
                 Ok(IncidentsTable::WrongShape)
@@ -266,8 +286,71 @@ fn incidents_table(conn: &Connection) -> Result<IncidentsTable> {
     }
 }
 
-fn columns_match_v1(conn: &Connection) -> Result<bool> {
-    let mut statement = conn.prepare("PRAGMA table_info(incidents)")?;
+fn pending_table(conn: &Connection) -> Result<PendingTable> {
+    let object_type: Option<String> = conn
+        .query_row(
+            "SELECT type FROM sqlite_master WHERE name = 'pending_incidents' COLLATE NOCASE",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    match object_type.as_deref() {
+        None => Ok(PendingTable::Missing),
+        Some("table") => {
+            if columns_match(conn, "pending_incidents", &PENDING_COLUMNS)?
+                && has_the_pending_unique_key(conn)?
+            {
+                Ok(PendingTable::V2)
+            } else {
+                Ok(PendingTable::WrongShape)
+            }
+        }
+        Some(other) => bail!("the database has a {other} named pending_incidents, not a table"),
+    }
+}
+
+/// `save_pending` upserts on `(card_id, at_unix, kind)`. SQLite accepts that
+/// conflict target only through a non-partial unique index over exactly those
+/// columns; it does not care about their order.
+fn has_the_pending_unique_key(conn: &Connection) -> Result<bool> {
+    let mut statement = conn.prepare(
+        "SELECT name FROM pragma_index_list('pending_incidents')
+         WHERE \"unique\" = 1 AND partial = 0",
+    )?;
+    let indexes = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    for index in indexes {
+        let mut statement =
+            conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+        let names = statement
+            .query_map([&index], |row| row.get::<_, Option<String>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if names.iter().any(Option::is_none) {
+            continue;
+        }
+        let mut names: Vec<String> = names
+            .into_iter()
+            .flatten()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        names.sort();
+        if names == ["at_unix", "card_id", "kind"] {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn columns_match(
+    conn: &Connection,
+    table: &str,
+    expected: &[(&str, Affinity, bool)],
+) -> Result<bool> {
+    // `table` is one of the constants above; PRAGMA takes no parameters here.
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let columns = statement
         .query_map([], |row| {
             Ok(Column {
@@ -280,9 +363,9 @@ fn columns_match_v1(conn: &Connection) -> Result<bool> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let mut seen = [false; V1_COLUMNS.len()];
+    let mut seen = vec![false; expected.len()];
     for column in &columns {
-        let Some(index) = V1_COLUMNS
+        let Some(index) = expected
             .iter()
             .position(|(name, _, _)| column.name.eq_ignore_ascii_case(name))
         else {
@@ -297,10 +380,11 @@ fn columns_match_v1(conn: &Connection) -> Result<bool> {
         }
         seen[index] = true;
 
-        let (name, expected_affinity, not_null) = V1_COLUMNS[index];
+        let (name, expected_affinity, not_null) = expected[index];
         if name == "id" {
-            // `last_insert_rowid` and the `id` column only agree when this is
-            // the exact rowid alias.
+            // `id` must stay the exact `INTEGER PRIMARY KEY` rowid alias:
+            // `insert` reads `last_insert_rowid`, and both tables address
+            // their rows by this id.
             if column.pk != 1 || !column.declared_type.trim().eq_ignore_ascii_case("INTEGER") {
                 return Ok(false);
             }
@@ -317,8 +401,6 @@ fn columns_match_v1(conn: &Connection) -> Result<bool> {
 
 /// Move the wrong-shape `incidents` table to a free `incidents_legacy*` name.
 fn quarantine_incidents(conn: &Connection) -> Result<String> {
-    let legacy = next_legacy_name(conn)?;
-
     // A renamed table keeps its index names. Free the name that the new table
     // needs. An index holds no incident rows, so dropping it loses no data.
     let legacy_index: bool = conn.query_row(
@@ -336,17 +418,28 @@ fn quarantine_incidents(conn: &Connection) -> Result<String> {
             .context("drop the index of the old incidents table")?;
     }
 
-    conn.execute_batch(&format!("ALTER TABLE incidents RENAME TO \"{legacy}\""))
-        .context("move the old incidents table aside")?;
+    rename_table(conn, "incidents")
+}
+
+/// Move the wrong-shape `pending_incidents` table to a free
+/// `pending_incidents_legacy*` name.
+fn quarantine_pending(conn: &Connection) -> Result<String> {
+    rename_table(conn, "pending_incidents")
+}
+
+fn rename_table(conn: &Connection, table: &str) -> Result<String> {
+    let legacy = next_legacy_name(conn, table)?;
+    conn.execute_batch(&format!("ALTER TABLE \"{table}\" RENAME TO \"{legacy}\""))
+        .with_context(|| format!("move the old {table} table aside"))?;
     Ok(legacy)
 }
 
-fn next_legacy_name(conn: &Connection) -> Result<String> {
+fn next_legacy_name(conn: &Connection, table: &str) -> Result<String> {
     for suffix in 1..=1000 {
         let name = if suffix == 1 {
-            "incidents_legacy".to_owned()
+            format!("{table}_legacy")
         } else {
-            format!("incidents_legacy_{suffix}")
+            format!("{table}_legacy_{suffix}")
         };
         let taken: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1 COLLATE NOCASE)",
@@ -357,7 +450,7 @@ fn next_legacy_name(conn: &Connection) -> Result<String> {
             return Ok(name);
         }
     }
-    bail!("no free name for the old incidents table")
+    bail!("no free name for the old {table} table")
 }
 
 impl Store {
@@ -625,6 +718,21 @@ mod tests {
         let store = Store::open(&dir.path().join("incidents.db")).expect("open the store");
         (dir, store)
     }
+
+    /// The version 2 pending columns, without a unique key.
+    const PENDING_TABLE_COLUMNS: &str = "
+        id             INTEGER PRIMARY KEY,
+        card_id        INTEGER NOT NULL,
+        at_unix        INTEGER NOT NULL,
+        kind           TEXT    NOT NULL,
+        device         TEXT,
+        profile_before TEXT,
+        profile_after  TEXT,
+        codec          TEXT,
+        detail         TEXT,
+        journal        TEXT,
+        deadline       INTEGER NOT NULL,
+        from_journal   INTEGER NOT NULL";
 
     #[test]
     fn a_new_store_is_empty() {
@@ -910,6 +1018,151 @@ mod tests {
             .query_row("SELECT id FROM incidents_legacy_2", [], |row| row.get(0))
             .expect("the wrong-shape rows moved to the next free name");
         assert_eq!(moved, 7);
+    }
+
+    #[test]
+    fn a_wrong_shape_pending_table_is_moved_aside() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("incidents.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .unwrap();
+            conn.execute_batch(
+                "INSERT INTO incidents (at_unix, kind) VALUES (5, 'balance-drift');
+                 CREATE TABLE pending_incidents (id INTEGER PRIMARY KEY);
+                 INSERT INTO pending_incidents (id) VALUES (7);",
+            )
+            .unwrap();
+        }
+
+        // The version 2 early return accepted this table, so the first pending
+        // write failed on the missing `card_id` column.
+        let store = Store::open(&path).expect("recover the wrong pending shape");
+        assert_eq!(store.summary().unwrap().total, 1);
+
+        let pending = sample(1_700_000_000, kind::TRANSPORT_FAILURE);
+        let id = store
+            .save_pending(98, 1_700_000_002, true, &pending)
+            .expect("save a pending row into the repaired table");
+        assert_eq!(
+            store.load_pending().unwrap(),
+            vec![PendingRow {
+                id,
+                card_id: 98,
+                deadline: 1_700_000_002,
+                from_journal: true,
+                incident: pending.clone(),
+            }]
+        );
+        store.promote_pending(id, &pending).unwrap();
+        assert_eq!(store.since(0, 10).unwrap().len(), 2);
+        drop(store);
+
+        let conn = Connection::open(&path).unwrap();
+        let kept: i64 = conn
+            .query_row("SELECT id FROM pending_incidents_legacy", [], |row| {
+                row.get(0)
+            })
+            .expect("the old pending rows are kept");
+        assert_eq!(kept, 7);
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_pending_table_without_its_unique_key_is_moved_aside() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("incidents.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE pending_incidents ({PENDING_TABLE_COLUMNS});
+                 INSERT INTO pending_incidents
+                     (card_id, at_unix, kind, deadline, from_journal)
+                 VALUES (7, 1700000000, 'transport-failure', 1700000002, 1);"
+            ))
+            .unwrap();
+        }
+
+        // Every column is right, but `save_pending` needs the unique key as its
+        // `ON CONFLICT` target, and this table has no unique index.
+        let store = Store::open(&path).expect("recover a pending table without its unique key");
+        let pending = sample(1_700_000_000, kind::TRANSPORT_FAILURE);
+        let first = store
+            .save_pending(98, 1_700_000_002, true, &pending)
+            .expect("save into the repaired table");
+        let second = store
+            .save_pending(98, 1_700_000_002, true, &pending)
+            .expect("upsert in the repaired table");
+        assert_eq!(first, second);
+        assert_eq!(store.load_pending().unwrap().len(), 1);
+        drop(store);
+
+        let conn = Connection::open(&path).unwrap();
+        let kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pending_incidents_legacy WHERE card_id = 7",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the old pending rows are kept");
+        assert_eq!(kept, 1);
+    }
+
+    #[test]
+    fn a_compatible_pending_table_is_not_moved_aside() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("incidents.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE pending_incidents ({PENDING_TABLE_COLUMNS});
+                 CREATE UNIQUE INDEX pending_episode
+                     ON pending_incidents(kind, at_unix, card_id);
+                 INSERT INTO pending_incidents
+                     (card_id, at_unix, kind, deadline, from_journal)
+                 VALUES (7, 1700000000, 'transport-failure', 1700000002, 1);"
+            ))
+            .unwrap();
+        }
+
+        // A separate unique index in another column order still serves the
+        // `ON CONFLICT(card_id, at_unix, kind)` target, so its rows stay live.
+        let store = Store::open(&path).expect("accept a compatible pending table");
+        let rows = store.load_pending().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].card_id, 7);
+
+        let pending = sample(1_700_000_000, kind::TRANSPORT_FAILURE);
+        let id = store
+            .save_pending(7, 1_700_000_002, true, &pending)
+            .expect("upsert into the compatible table");
+        assert_eq!(id, rows[0].id);
+        let rows = store.load_pending().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].deadline, 1_700_000_002);
+        drop(store);
+
+        let conn = Connection::open(&path).unwrap();
+        let legacy: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE name = 'pending_incidents_legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy, 0);
     }
 
     #[test]
