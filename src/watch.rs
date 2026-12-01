@@ -1133,11 +1133,11 @@ impl<'a> Observer<'a> {
         let pending_episodes = std::mem::take(&mut self.pending);
         for mut pending in pending_episodes {
             if now_unix >= pending.deadline {
-                // A restarted watcher has no journal buffer yet. Keep the
-                // context that was saved with the pending row.
-                if let Some(journal) = self.context(pending.incident.at_unix) {
-                    pending.incident.journal = Some(journal);
-                }
+                // A restarted watcher has no journal buffer yet. Merge the
+                // context saved with the pending row, so a new line in the
+                // same second does not replace the trigger line.
+                let current = self.context(pending.incident.at_unix);
+                pending.incident.journal = merge_journal(pending.incident.journal.take(), current);
                 let id = self
                     .store
                     .promote_pending(pending.store_id, &pending.incident)?;
@@ -1853,6 +1853,32 @@ impl<'a> Observer<'a> {
     }
 }
 
+/// Join the journal context saved with a pending row to a newer one. The
+/// saved lines stay first. A line that the saved context already has is not
+/// repeated, but a second identical line in the newer context is a real line
+/// and stays.
+fn merge_journal(saved: Option<String>, current: Option<String>) -> Option<String> {
+    match (saved, current) {
+        (Some(saved), Some(current)) => {
+            let mut merged: Vec<&str> = Vec::new();
+            let mut saved_counts: HashMap<&str, usize> = HashMap::new();
+            for line in saved.split('\n') {
+                merged.push(line);
+                *saved_counts.entry(line).or_default() += 1;
+            }
+            for line in current.split('\n') {
+                match saved_counts.get_mut(line) {
+                    Some(count) if *count > 0 => *count -= 1,
+                    _ => merged.push(line),
+                }
+            }
+            Some(merged.join("\n"))
+        }
+        (saved, None) => saved,
+        (None, current) => current,
+    }
+}
+
 fn left_right(levels: &StreamLevels) -> Option<(f64, f64)> {
     let left_index = levels
         .map
@@ -2434,6 +2460,41 @@ mod tests {
                 .contains("Failure in Bluetooth audio transport")
         );
         assert!(store.load_pending().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_restored_pending_keeps_its_saved_journal_line() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 5))
+            .unwrap();
+        assert_eq!(store.load_pending().unwrap().len(), 1);
+        // Simulate a crash after the cursor advanced past the trigger line.
+        drop(observer);
+
+        let mut restarted = Observer::new(&store);
+        restarted.restore_pending().unwrap();
+        restarted
+            .on_monitor(&dump(WITH_EARBUDS), T + 6, true)
+            .unwrap();
+        // The first new line in that second is not the trigger line.
+        restarted
+            .on_journal(journal_at("terminated unexpectedly", T + 5))
+            .unwrap();
+        restarted.flush_pending(T + 8).unwrap();
+
+        let row = only(&recorded(&store), kind::TRANSPORT_FAILURE);
+        let journal = row.journal.as_deref().unwrap_or_default();
+        assert!(
+            journal.contains("Failure in Bluetooth audio transport"),
+            "the saved trigger line is lost: {journal:?}"
+        );
+        assert!(
+            journal.contains("terminated unexpectedly"),
+            "the new line is lost: {journal:?}"
+        );
     }
 
     #[test]
