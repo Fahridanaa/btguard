@@ -56,7 +56,7 @@ This repository does not change those files. It watches the stack they run on.
 The hand fix is policy without a record. This project adds the record first.
 
 - **Observe.** Watch the graph and the journal, and store each incident with
-  the journal lines from the same second.
+  the journal lines within the two-second window.
 - **Decide later.** After one week of data, decide what to enforce. Do not
   guess now.
 - **Enforce in the right place.** Profile and balance policy belongs in a
@@ -124,22 +124,22 @@ A row is recorded only for a real deviation:
 | `balance-drift` | A stream on the earbud sink was corrected (left at least 6 dB below right) and the correction dropped by at least 3 dB, including a full loss. |
 
 A normal disconnect makes no row. It cancels a pending off or teardown
-episode that started within one second. A transport or SCO line that joins
-that off episode is part of the teardown and makes no row. A transport or SCO
-line while the card is connected is evidence: its row survives a disconnect
-or a `pw-dump` restart in that window. A real failure while the card stays
-connected makes one row after the window.
+episode that started within the two-second window. A transport or SCO line
+that joins that off episode is part of the teardown and makes no row. A
+transport or SCO line while the card is connected is evidence: its row
+survives a disconnect or a `pw-dump` restart in that window. A real failure
+while the card stays connected makes one row after the window.
 
-**One row per deviation.** A profile change and a transport failure within one
-second are one row, not two. A profile selection that arrives as a card update
-and then a sink codec update is one row, with the new codec filled in, even
-when the updates are two seconds apart and in either order. A restore to the
-target profile or codec is the repair of a deviation, not a second deviation.
-A burst of journal lines that crosses a second boundary is one row.
+**One row per deviation.** A profile change and a transport failure within the
+two-second window are one row, not two. A profile selection that arrives as a
+card update and then a sink codec update is one row, with the new codec filled
+in, even when the updates are two seconds apart and in either order. A restore
+to the target profile or codec is the repair of a deviation, not a second
+deviation. A burst of journal lines within the two-second window is one row.
 
 **Journal window.** The watcher keeps the last 10 seconds of relevant journal
-lines. A line within one second of a row is attached to it, before or after the
-row is written.
+lines. A line within two seconds of a row is attached to it, before or after
+the row is written.
 
 **Off while connected.** A connected card on `off` is silent. The watcher holds
 the transition for the teardown window. If the card disconnects or returns to
@@ -197,7 +197,7 @@ the rows, and `pending_incidents` for episodes inside their window. The
 | `profile_before`, `profile_after` | The card profile around the incident. |
 | `codec` | The codec in use. |
 | `detail` | Free text from the observer. |
-| `journal` | The journal lines within one second, one per line. |
+| `journal` | The journal lines within two seconds, one per line. |
 
 A normal disconnect is not a kind and not a row. It is a transition.
 
@@ -234,9 +234,10 @@ These are measured on this machine, not assumed.
   line: `Bluetooth: hci0: SCO packet for unknown connection handle N`.
 - **A normal disconnect is not a row.** The card reports `off` and then leaves
   the graph. The watcher cancels a pending off or teardown episode that started
-  within one second, so the `off` profile and the teardown transport lines make
-  no row. A transport or SCO line while the card is connected is evidence: the
-  row survives a disconnect or a `pw-dump` restart in the window.
+  within two seconds, so the `off` profile and the teardown transport lines
+  make no row. A transport or SCO line while the card is connected is
+  evidence: the row survives a disconnect or a `pw-dump` restart in the
+  window.
 - **`journalctl --after-cursor` resumes a gap.** On 2026-11-19 a cursor from
   the current journal replayed a line written after the follower started. The
   watcher saves `__CURSOR` after every relevant line and restarts `journalctl`
