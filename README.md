@@ -187,10 +187,12 @@ the card stays connected records one row; see
 
 ## The incident table
 
-`src/store.rs` owns the schema. Version 3 keeps three tables: `incidents` for
+`src/store.rs` owns the schema. Version 4 keeps three tables: `incidents` for
 the rows, `pending_incidents` for episodes inside their window, and
-`off_episodes` for a written off row whose card has not returned. The
-`incidents` table is:
+`off_episodes` for a written off row whose card has not returned. The marker
+keeps the off transition, so a transport row that folded into the off does not
+widen the episode after a restart. A version 3 marker has no transition, so it
+falls back to its row time. The `incidents` table is:
 
 | Column | Meaning |
 |---|---|
