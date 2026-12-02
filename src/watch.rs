@@ -940,6 +940,30 @@ fn encode_levels(levels: &[(u64, StreamLevels)]) -> Option<String> {
     Some(Value::Array(saved).to_string())
 }
 
+/// Read back the levels saved with an off episode. A missing or unreadable
+/// baseline cannot judge a loss that already happened before the first
+/// snapshot. The first snapshot is the fallback; an off state alone is not
+/// evidence of a deviation.
+fn restored_levels(card_id: u64, saved: Option<&str>) -> Vec<(u64, StreamLevels)> {
+    match saved {
+        Some(saved) => match decode_levels(saved) {
+            Some(levels) => levels,
+            None => {
+                eprintln!(
+                    "btguard watch: the saved balance baseline for card {card_id} is unreadable; the first snapshot is the fallback"
+                );
+                Vec::new()
+            }
+        },
+        None => {
+            eprintln!(
+                "btguard watch: card {card_id} has no saved balance baseline; the first snapshot is the fallback"
+            );
+            Vec::new()
+        }
+    }
+}
+
 /// Read back what `encode_levels` wrote. A value this build cannot read is
 /// dropped, never a reason to refuse the incident log.
 fn decode_levels(raw: &str) -> Option<Vec<(u64, StreamLevels)>> {
@@ -981,6 +1005,9 @@ pub struct Observer<'a> {
     disconnects: Vec<(u64, i64)>,
     /// Per-stream channel levels from the previous update.
     volumes: HashMap<u64, StreamLevels>,
+    /// The last card each output stream fed. The sink node can leave the graph
+    /// before the card goes off, so the off baseline uses the last known owner.
+    node_cards: HashMap<u64, u64>,
     /// The last usable profile per card. `off` is teardown, not audio.
     last_profiles: HashMap<u64, String>,
     /// The last codec per card. A removed sink must not erase it.
@@ -1011,6 +1038,7 @@ impl<'a> Observer<'a> {
             pending: Vec::new(),
             disconnects: Vec::new(),
             volumes: HashMap::new(),
+            node_cards: HashMap::new(),
             last_profiles: HashMap::new(),
             last_codecs: HashMap::new(),
             profile_rows: Vec::new(),
@@ -1027,6 +1055,20 @@ impl<'a> Observer<'a> {
     pub fn restore_pending(&mut self) -> Result<()> {
         for row in self.store.load_pending()? {
             self.restored.insert(row.card_id);
+            if row.incident.profile_after.as_deref() == Some("off") {
+                // The off row is still pending, so it has no marker yet. Its
+                // levels were written when the off started; keep them for the
+                // first snapshot and for the promotion.
+                let saved = self.store.load_off_levels(row.card_id)?;
+                let levels = restored_levels(row.card_id, saved.as_deref());
+                self.remember_off_levels(row.card_id, &levels);
+                self.off_episodes.entry(row.card_id).or_insert(OffEpisode {
+                    row: None,
+                    start_unix: row.incident.at_unix,
+                    end_unix: None,
+                    levels,
+                });
+            }
             self.pending.push(Pending {
                 store_id: row.id,
                 card_id: row.card_id,
@@ -1038,17 +1080,8 @@ impl<'a> Observer<'a> {
         }
         for row in self.store.load_off_episodes()? {
             self.restored.insert(row.card_id);
-            let levels = row
-                .levels
-                .as_deref()
-                .and_then(decode_levels)
-                .unwrap_or_default();
-            // Seed the first snapshot with the levels from before the off.
-            // The card may be silent and flat now; without this, its return
-            // would be compared with the flat level during the off.
-            for (node, level) in &levels {
-                self.volumes.insert(*node, level.clone());
-            }
+            let levels = restored_levels(row.card_id, row.levels.as_deref());
+            self.remember_off_levels(row.card_id, &levels);
             self.off_episodes.insert(
                 row.card_id,
                 OffEpisode {
@@ -1062,10 +1095,22 @@ impl<'a> Observer<'a> {
         Ok(())
     }
 
+    /// Seed the level and owner of each stream saved with an off episode. The
+    /// restarted first snapshot may be partial, so the live graph may not map
+    /// the stream to its card.
+    fn remember_off_levels(&mut self, card_id: u64, levels: &[(u64, StreamLevels)]) {
+        for (node, level) in levels {
+            self.volumes.insert(*node, level.clone());
+            self.node_cards.insert(*node, card_id);
+        }
+    }
+
     /// A restarted watcher cannot see a return to audio during its downtime.
     /// The first snapshot is the evidence: an off episode that is no longer
-    /// off, or whose card is gone, has ended and makes no row.
-    fn settle_restored_off(&mut self) -> Result<()> {
+    /// off, or whose card is gone, has ended. Its saved levels stay in memory
+    /// for the first comparison, so a loss during the downtime is still one
+    /// row. The database marker and levels are no longer a target.
+    fn settle_restored_off(&mut self, at_unix: i64) -> Result<()> {
         let mut keep = Vec::new();
         for pending in std::mem::take(&mut self.pending) {
             let still_off = self
@@ -1075,6 +1120,7 @@ impl<'a> Observer<'a> {
                 == Some("off");
             if !pending.from_journal && !still_off {
                 self.store.drop_pending(pending.store_id)?;
+                self.store.drop_off_levels(pending.card_id)?;
             } else {
                 keep.push(pending);
             }
@@ -1097,8 +1143,10 @@ impl<'a> Observer<'a> {
             .map(|(card_id, _)| *card_id)
             .collect();
         for card_id in ended {
+            if let Some(episode) = self.off_episodes.get_mut(&card_id) {
+                episode.end_unix = Some(at_unix);
+            }
             self.store.drop_off_episode(card_id)?;
-            self.off_episodes.remove(&card_id);
         }
         Ok(())
     }
@@ -1127,7 +1175,7 @@ impl<'a> Observer<'a> {
         }
 
         if baseline {
-            self.settle_restored_off()?;
+            self.settle_restored_off(at_unix)?;
         }
 
         let mut off_cards = Vec::new();
@@ -1306,8 +1354,15 @@ impl<'a> Observer<'a> {
                         levels.as_deref(),
                     )?
                 } else {
-                    self.store
-                        .promote_pending(pending.store_id, &pending.incident)?
+                    let id = self
+                        .store
+                        .promote_pending(pending.store_id, &pending.incident)?;
+                    if pending.is_off() {
+                        // The row is written, but the card returned inside
+                        // the window, so no marker keeps the levels.
+                        self.store.drop_off_levels(pending.card_id)?;
+                    }
+                    id
                 };
                 self.recent.push(RecentRow {
                     at_unix: pending.incident.at_unix,
@@ -1700,10 +1755,12 @@ impl<'a> Observer<'a> {
                 volumes: node.channel_volumes.clone(),
                 map: node.channel_map.clone(),
             };
-            let sink = self.earbud_sink_for(node);
-
-            let card_id =
-                sink.and_then(|sink| self.nodes.get(&sink).and_then(|node| node.device_id));
+            let mapped_card = self
+                .earbud_sink_for(node)
+                .and_then(|sink| self.nodes.get(&sink).and_then(|sink| sink.device_id));
+            // The restarted first snapshot can omit the sink node and links.
+            // The saved off levels still name the card that had the stream.
+            let card_id = mapped_card.or_else(|| self.saved_off_card(node.id));
 
             if let Some(card_id) = card_id
                 && self.in_off_episode(card_id)
@@ -1718,15 +1775,27 @@ impl<'a> Observer<'a> {
                     .or_else(|| self.saved_off_level(card_id, node.id))
                     .unwrap_or_else(|| levels.clone());
                 next.insert(node.id, old);
+                self.node_cards.insert(node.id, card_id);
                 continue;
             }
 
-            if !baseline
+            // A marker whose card came back during the downtime has no
+            // snapshot at the return. Its first snapshot is the evidence, so
+            // the saved level judges it here.
+            let judged_at_baseline = baseline
+                && card_id.is_some_and(|card_id| {
+                    self.card_returned(card_id) && self.off_episode_ended_at(card_id, at_unix)
+                });
+
+            if (!baseline || judged_at_baseline)
                 && let Some(card_id) = card_id
                 && !self.recent_disconnect(card_id, at_unix)
-                && let Some(old) = before.get(&node.id)
+                && let Some(old) = before
+                    .get(&node.id)
+                    .cloned()
+                    .or_else(|| self.saved_off_level(card_id, node.id))
                 && let (Some(old_db), Some(new_db)) =
-                    (db_against_right(old), db_against_right(&levels))
+                    (db_against_right(&old), db_against_right(&levels))
                 && old_db < CORRECTED_DB
                 && new_db > old_db + BALANCE_DROP_DB
             {
@@ -1764,8 +1833,14 @@ impl<'a> Observer<'a> {
             }
 
             next.insert(node.id, levels);
+            if let Some(card_id) = card_id {
+                self.node_cards.insert(node.id, card_id);
+            }
         }
 
+        // Forget the owner of a stream that left the graph, so a reused node
+        // id cannot inherit it.
+        self.node_cards.retain(|node, _| next.contains_key(node));
         self.volumes = next;
         Ok(())
     }
@@ -1792,14 +1867,37 @@ impl<'a> Observer<'a> {
     }
 
     fn start_off_pending(&mut self, card: &Card, at_unix: i64) -> Result<()> {
+        // The sink can leave the graph just before the card goes off. Refresh
+        // the owner from the current graph, and keep the last known one when
+        // the graph no longer maps the stream.
+        let owned: Vec<u64> = self
+            .nodes
+            .values()
+            .filter(|node| node.media_class == "Stream/Output/Audio")
+            .filter(|node| {
+                self.earbud_sink_for(node)
+                    .and_then(|sink| self.nodes.get(&sink))
+                    .and_then(|sink| sink.device_id)
+                    == Some(card.id)
+            })
+            .map(|node| node.id)
+            .collect();
+        for node in owned {
+            self.node_cards.insert(node, card.id);
+        }
+
         // A new off episode replaces the previous window. The journal buffer
         // is short, so only the newest off of a card is a target. Keep the
-        // levels from before the off while the card is silent.
+        // levels from before the off while the card is silent, and save them
+        // now: a restart inside the pending window has no marker yet.
         let levels: Vec<(u64, StreamLevels)> = self
             .volumes
             .iter()
+            .filter(|(node, _)| self.node_cards.get(node) == Some(&card.id))
             .map(|(node, level)| (*node, level.clone()))
             .collect();
+        let saved = encode_levels(&levels);
+        self.store.save_off_levels(card.id, saved.as_deref())?;
         self.off_episodes.insert(
             card.id,
             OffEpisode {
@@ -1911,18 +2009,48 @@ impl<'a> Observer<'a> {
         })
     }
 
+    /// The card whose saved off levels include this stream. The saved levels
+    /// are the only mapping left when the first snapshot omits the sink and
+    /// its links.
+    fn saved_off_card(&self, node_id: u64) -> Option<u64> {
+        self.off_episodes.iter().find_map(|(card_id, episode)| {
+            episode
+                .levels
+                .iter()
+                .any(|(node, _)| *node == node_id)
+                .then_some(*card_id)
+        })
+    }
+
+    /// True when a restored off episode ended at this snapshot's time. The
+    /// first snapshot is then the return evidence.
+    fn off_episode_ended_at(&self, card_id: u64, at_unix: i64) -> bool {
+        self.off_episodes
+            .get(&card_id)
+            .is_some_and(|episode| episode.end_unix == Some(at_unix))
+    }
+
+    /// The card is in the graph on an audio profile and not disconnected.
+    fn card_returned(&self, card_id: u64) -> bool {
+        self.cards.get(&card_id).is_some_and(|card| {
+            card.profile
+                .as_deref()
+                .is_some_and(|profile| profile != "off")
+                && card.connection.as_deref() != Some("disconnected")
+        })
+    }
+
     /// An off episode suppresses the balance check, because the card is silent
     /// and the stream can lose its correction as part of the teardown. The
     /// episode may still be pending or its row may already be written. A
     /// journal-proven transport or SCO row must not hide a balance drift.
     fn in_off_episode(&self, card_id: u64) -> bool {
-        self.off_episodes
-            .get(&card_id)
-            .is_some_and(|episode| episode.end_unix.is_none())
-            || self
-                .pending
-                .iter()
-                .any(|pending| pending.card_id == card_id && pending.is_off())
+        if let Some(episode) = self.off_episodes.get(&card_id) {
+            return episode.end_unix.is_none();
+        }
+        self.pending
+            .iter()
+            .any(|pending| pending.card_id == card_id && pending.is_off())
     }
 
     /// Attach a teardown line to the off episode whose window holds the
@@ -2004,6 +2132,9 @@ impl<'a> Observer<'a> {
                 && !(keep_journal_evidence && pending.from_journal);
             if canceled {
                 self.store.drop_pending(pending.store_id)?;
+                if pending.is_off() {
+                    self.store.drop_off_levels(pending.card_id)?;
+                }
             } else {
                 keep.push(pending);
             }
@@ -2272,6 +2403,19 @@ mod tests {
         line.at_unix = at_unix;
         line.cursor = Some(format!("cursor-{at_unix}"));
         line
+    }
+
+    fn off_incident(at_unix: i64) -> Incident {
+        Incident {
+            at_unix,
+            kind: kind::PROFILE_CHANGE.to_owned(),
+            device: Some("bluez_card.test".to_owned()),
+            profile_before: Some("a2dp-sink-sbc".to_owned()),
+            profile_after: Some("off".to_owned()),
+            codec: Some("sbc".to_owned()),
+            detail: None,
+            journal: None,
+        }
     }
 
     fn baseline<'a>(store: &'a Store, raw: &str, at: i64) -> Observer<'a> {
@@ -4146,6 +4290,216 @@ mod tests {
         let row = only(&recorded(&store), kind::BALANCE_DRIFT);
         assert_eq!(row.at_unix, T + 10);
         assert!(row.detail.as_deref().unwrap().contains("was lost"));
+    }
+
+    #[test]
+    fn a_balance_lost_during_an_off_is_one_row_after_a_restart_with_a_partial_baseline() {
+        let (_dir, store) = store();
+        let mut first = baseline(&store, WITH_STREAMS, T);
+        let objects = dump(WITH_STREAMS);
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        first.on_monitor(&[card.clone()], T + 5, false).unwrap();
+        first.flush_pending(T + 7).unwrap();
+        let mut meiro = object(&objects, 74);
+        set(
+            &mut meiro,
+            "/info/params/Props/0/channelVolumes",
+            json!([1.0, 1.0]),
+        );
+        first.on_monitor(&[meiro.clone()], T + 8, false).unwrap();
+        drop(first);
+
+        // The first snapshot after the restart has no sink node or links, so
+        // the stream cannot be mapped through the live graph.
+        let mut second = Observer::new(&store);
+        second.restore_pending().unwrap();
+        second
+            .on_monitor(&[card, meiro.clone()], T + 8, true)
+            .unwrap();
+        second
+            .on_monitor(&[object(&objects, 98), meiro], T + 10, true)
+            .unwrap();
+        second.flush_pending(T + 10).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(count(&rows, kind::BALANCE_DRIFT), 1, "rows: {rows:#?}");
+        assert_eq!(only(&rows, kind::BALANCE_DRIFT).at_unix, T + 10);
+        assert_eq!(count(&rows, kind::PROFILE_CHANGE), 1, "rows: {rows:#?}");
+    }
+
+    #[test]
+    fn a_balance_lost_inside_an_off_pending_is_one_row_after_a_restart() {
+        let (_dir, store) = store();
+        let mut first = baseline(&store, WITH_STREAMS, T);
+        let objects = dump(WITH_STREAMS);
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        let mut meiro = object(&objects, 74);
+        set(
+            &mut meiro,
+            "/info/params/Props/0/channelVolumes",
+            json!([1.0, 1.0]),
+        );
+        first
+            .on_monitor(&[card.clone(), meiro.clone()], T + 5, false)
+            .unwrap();
+        // The stream is already flat, but the off episode suppresses it. The
+        // row is still pending; only its levels are on disk.
+        assert_eq!(count(&recorded(&store), kind::BALANCE_DRIFT), 0);
+        assert_eq!(store.load_pending().unwrap().len(), 1);
+        drop(first);
+
+        let mut second = Observer::new(&store);
+        second.restore_pending().unwrap();
+        second
+            .on_monitor(&[card, meiro.clone()], T + 6, true)
+            .unwrap();
+        second.flush_pending(T + 7).unwrap();
+        second
+            .on_monitor(&[object(&objects, 98), meiro], T + 9, true)
+            .unwrap();
+        second.flush_pending(T + 9).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(count(&rows, kind::BALANCE_DRIFT), 1, "rows: {rows:#?}");
+        assert_eq!(only(&rows, kind::BALANCE_DRIFT).at_unix, T + 9);
+        assert_eq!(count(&rows, kind::PROFILE_CHANGE), 1, "rows: {rows:#?}");
+    }
+
+    #[test]
+    fn a_balance_lost_during_downtime_is_one_row_at_the_first_snapshot() {
+        let (_dir, store) = store();
+        let mut first = baseline(&store, WITH_STREAMS, T);
+        let objects = dump(WITH_STREAMS);
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        first.on_monitor(&[card], T + 5, false).unwrap();
+        first.flush_pending(T + 7).unwrap();
+        drop(first);
+
+        // The card returned while the watcher was down, and the stream lost
+        // its correction then. The first snapshot is the only evidence.
+        let mut meiro = object(&objects, 74);
+        set(
+            &mut meiro,
+            "/info/params/Props/0/channelVolumes",
+            json!([1.0, 1.0]),
+        );
+        let mut second = Observer::new(&store);
+        second.restore_pending().unwrap();
+        second
+            .on_monitor(&[object(&objects, 98), meiro], T + 9, true)
+            .unwrap();
+        second.flush_pending(T + 9).unwrap();
+
+        let rows = recorded(&store);
+        let row = only(&rows, kind::BALANCE_DRIFT);
+        assert_eq!(row.at_unix, T + 9);
+        assert!(row.detail.as_deref().unwrap().contains("was lost"));
+        assert_eq!(count(&rows, kind::PROFILE_CHANGE), 1, "rows: {rows:#?}");
+    }
+
+    #[test]
+    fn an_off_marker_without_levels_makes_no_balance_row() {
+        let (_dir, store) = store();
+        store
+            .promote_off_pending(0, 98, T + 5, &off_incident(T + 7), None)
+            .unwrap();
+        let mut observer = Observer::new(&store);
+        observer.restore_pending().unwrap();
+
+        let objects = dump(WITH_STREAMS);
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        let mut meiro = object(&objects, 74);
+        set(
+            &mut meiro,
+            "/info/params/Props/0/channelVolumes",
+            json!([1.0, 1.0]),
+        );
+        observer
+            .on_monitor(&[card, meiro.clone()], T + 8, true)
+            .unwrap();
+        observer
+            .on_monitor(&[object(&objects, 98), meiro], T + 10, true)
+            .unwrap();
+        observer.flush_pending(T + 10).unwrap();
+
+        // No saved level means no evidence of a loss. The off row stays; a
+        // balance row would be invented.
+        let rows = recorded(&store);
+        assert_eq!(rows.len(), 1, "only the off row: {rows:#?}");
+        assert_eq!(count(&rows, kind::BALANCE_DRIFT), 0);
+    }
+
+    #[test]
+    fn an_off_marker_without_levels_uses_the_first_snapshot() {
+        let (_dir, store) = store();
+        store
+            .promote_off_pending(0, 98, T + 5, &off_incident(T + 7), None)
+            .unwrap();
+        let mut observer = Observer::new(&store);
+        observer.restore_pending().unwrap();
+
+        // The first snapshot is the whole graph, and the correction is still
+        // in place. It is the best baseline available.
+        let objects = dump(WITH_STREAMS);
+        let mut full = objects.clone();
+        let card = full
+            .iter_mut()
+            .find(|object| object["id"] == json!(98))
+            .expect("the card");
+        set(card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&full, T + 8, true).unwrap();
+
+        // The card returns, then the stream loses its correction.
+        observer
+            .on_monitor(&[object(&objects, 98)], T + 10, false)
+            .unwrap();
+        let mut meiro = object(&objects, 74);
+        set(
+            &mut meiro,
+            "/info/params/Props/0/channelVolumes",
+            json!([1.0, 1.0]),
+        );
+        observer.on_monitor(&[meiro], T + 11, false).unwrap();
+        observer.flush_pending(T + 11).unwrap();
+
+        let row = only(&recorded(&store), kind::BALANCE_DRIFT);
+        assert_eq!(row.at_unix, T + 11);
+        assert!(row.detail.as_deref().unwrap().contains("was lost"));
+    }
+
+    #[test]
+    fn corrupt_off_levels_make_no_balance_row_and_do_not_crash() {
+        let (_dir, store) = store();
+        store
+            .promote_off_pending(0, 98, T + 5, &off_incident(T + 7), Some("not json"))
+            .unwrap();
+        let mut observer = Observer::new(&store);
+        observer.restore_pending().unwrap();
+
+        let objects = dump(WITH_STREAMS);
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        let mut meiro = object(&objects, 74);
+        set(
+            &mut meiro,
+            "/info/params/Props/0/channelVolumes",
+            json!([1.0, 1.0]),
+        );
+        observer
+            .on_monitor(&[card, meiro.clone()], T + 8, true)
+            .unwrap();
+        observer
+            .on_monitor(&[object(&objects, 98), meiro], T + 10, true)
+            .unwrap();
+        observer.flush_pending(T + 10).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(rows.len(), 1, "only the off row: {rows:#?}");
+        assert_eq!(count(&rows, kind::BALANCE_DRIFT), 0);
     }
 
     #[test]
