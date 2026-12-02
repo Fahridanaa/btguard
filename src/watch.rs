@@ -1576,7 +1576,20 @@ impl<'a> Observer<'a> {
 
             if !baseline
                 && let Some(card_id) = card_id
-                && !self.in_off_episode(card_id)
+                && self.in_off_episode(card_id)
+            {
+                // The card is silent during the off, so a drift there is not
+                // meaningful. Keep the level from before the off, so a
+                // correction that is still lost when the card returns makes
+                // one row.
+                if let Some(old) = before.get(&node.id) {
+                    next.insert(node.id, old.clone());
+                }
+                continue;
+            }
+
+            if !baseline
+                && let Some(card_id) = card_id
                 && !self.recent_disconnect(card_id, at_unix)
                 && let Some(old) = before.get(&node.id)
                 && let (Some(old_db), Some(new_db)) =
@@ -3650,6 +3663,105 @@ mod tests {
         let rows = recorded(&store);
         assert_eq!(rows.len(), 1, "rows: {rows:#?}");
         assert_eq!(count(&rows, kind::BALANCE_DRIFT), 0);
+    }
+
+    #[test]
+    fn a_balance_lost_during_an_off_is_one_row_after_the_return() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_STREAMS, T);
+        let objects = dump(WITH_STREAMS);
+
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 5, false).unwrap();
+        observer.flush_pending(T + 7).unwrap();
+        assert_eq!(recorded(&store).len(), 1, "the off row is written");
+
+        // The stream loses its correction while the card is off.
+        let mut meiro = object(&objects, 74);
+        set(
+            &mut meiro,
+            "/info/params/Props/0/channelVolumes",
+            json!([1.0, 1.0]),
+        );
+        observer.on_monitor(&[meiro.clone()], T + 8, false).unwrap();
+        assert_eq!(
+            count(&recorded(&store), kind::BALANCE_DRIFT),
+            0,
+            "the loss during the off is not a row"
+        );
+
+        // The card returns and the stream is still flat.
+        observer
+            .on_monitor(&[object(&objects, 98)], T + 9, false)
+            .unwrap();
+        observer.on_monitor(&[meiro], T + 10, false).unwrap();
+
+        let row = only(&recorded(&store), kind::BALANCE_DRIFT);
+        assert_eq!(row.at_unix, T + 9);
+        assert!(row.detail.as_deref().unwrap().contains("was lost"));
+    }
+
+    #[test]
+    fn a_balance_that_comes_back_during_the_off_is_not_a_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_STREAMS, T);
+        let objects = dump(WITH_STREAMS);
+
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 5, false).unwrap();
+        observer.flush_pending(T + 7).unwrap();
+
+        let mut meiro = object(&objects, 74);
+        set(
+            &mut meiro,
+            "/info/params/Props/0/channelVolumes",
+            json!([1.0, 1.0]),
+        );
+        observer.on_monitor(&[meiro], T + 8, false).unwrap();
+
+        // The correction comes back while the card is still off.
+        observer
+            .on_monitor(&[object(&objects, 74)], T + 9, false)
+            .unwrap();
+        observer
+            .on_monitor(&[object(&objects, 98)], T + 10, false)
+            .unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(rows.len(), 1, "only the off row: {rows:#?}");
+        assert_eq!(count(&rows, kind::BALANCE_DRIFT), 0);
+    }
+
+    #[test]
+    fn a_balance_lost_after_the_return_is_one_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_STREAMS, T);
+        let objects = dump(WITH_STREAMS);
+
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 5, false).unwrap();
+        observer.flush_pending(T + 7).unwrap();
+
+        // The card returns with the correction still in place.
+        observer
+            .on_monitor(&[object(&objects, 98)], T + 8, false)
+            .unwrap();
+        assert_eq!(count(&recorded(&store), kind::BALANCE_DRIFT), 0);
+
+        let mut meiro = object(&objects, 74);
+        set(
+            &mut meiro,
+            "/info/params/Props/0/channelVolumes",
+            json!([1.0, 1.0]),
+        );
+        observer.on_monitor(&[meiro], T + 9, false).unwrap();
+
+        let row = only(&recorded(&store), kind::BALANCE_DRIFT);
+        assert_eq!(row.at_unix, T + 9);
+        assert!(row.detail.as_deref().unwrap().contains("was lost"));
     }
 
     #[test]
