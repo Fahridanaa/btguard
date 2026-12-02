@@ -1125,15 +1125,15 @@ impl<'a> Observer<'a> {
             return Ok(());
         }
 
-        if trigger == kind::TRANSPORT_FAILURE
+        if matches!(trigger, kind::TRANSPORT_FAILURE | kind::SCO_ORPHAN)
             && self
                 .cards
                 .get(&card_id)
                 .and_then(|card| card.profile.as_deref())
                 == Some("off")
-            && self.attach_transport_to_off(card_id, &line)?
+            && self.attach_teardown_to_off(card_id, &line)?
         {
-            // The card is still off, so this transport line is part of that
+            // The card is still off, so this teardown line is part of that
             // off episode, even when the line is outside the context window.
             self.append_to_recent(line.at_unix, &line.message, None)?;
             self.prune(line.at_unix);
@@ -1724,9 +1724,9 @@ impl<'a> Observer<'a> {
                 .any(|pending| pending.card_id == card_id && pending.is_off())
     }
 
-    /// Attach a transport line to the off episode of a card that is still
+    /// Attach a teardown line to the off episode of a card that is still
     /// off. The episode may still be pending, or its row may be written.
-    fn attach_transport_to_off(&mut self, card_id: u64, line: &JournalLine) -> Result<bool> {
+    fn attach_teardown_to_off(&mut self, card_id: u64, line: &JournalLine) -> Result<bool> {
         if let Some(pending) = self
             .pending
             .iter_mut()
@@ -3095,6 +3095,74 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("Failure in Bluetooth audio transport")
+        );
+    }
+
+    #[test]
+    fn a_sco_line_after_an_off_row_is_not_a_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 5, false).unwrap();
+        observer.flush_pending(T + 7).unwrap();
+        assert_eq!(recorded(&store).len(), 1, "the off row is written");
+
+        // The card is still off, so this SCO line is part of that episode.
+        observer
+            .on_journal(journal_at(
+                "SCO packet for unknown connection handle",
+                T + 8,
+            ))
+            .unwrap();
+        observer.flush_pending(T + 10).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(rows.len(), 1, "rows: {rows:#?}");
+        assert_eq!(count(&rows, kind::SCO_ORPHAN), 0);
+        let row = only(&rows, kind::PROFILE_CHANGE);
+        assert_eq!(row.profile_after.as_deref(), Some("off"));
+        assert!(
+            row.journal
+                .as_deref()
+                .unwrap()
+                .contains("SCO packet for unknown connection handle")
+        );
+    }
+
+    #[test]
+    fn a_sco_line_two_seconds_after_an_off_pending_is_not_a_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 5, false).unwrap();
+        assert!(recorded(&store).is_empty(), "the off row is pending");
+
+        // At the deadline the line is two seconds from the pending start, so
+        // the one-second context window does not cover it.
+        observer
+            .on_journal(journal_at(
+                "SCO packet for unknown connection handle",
+                T + 7,
+            ))
+            .unwrap();
+        observer.flush_pending(T + 10).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(rows.len(), 1, "rows: {rows:#?}");
+        assert_eq!(count(&rows, kind::SCO_ORPHAN), 0);
+        let row = only(&rows, kind::PROFILE_CHANGE);
+        assert_eq!(row.profile_after.as_deref(), Some("off"));
+        assert!(
+            row.journal
+                .as_deref()
+                .unwrap()
+                .contains("SCO packet for unknown connection handle")
         );
     }
 
