@@ -1,7 +1,7 @@
 //! SQLite incident store.
 //!
 //! The `incidents` table holds every row: a time, a kind, the profile and
-//! codec around it, and the journal lines from the same second. The
+//! codec around it, and the journal lines from the same window. The
 //! `pending_incidents` table holds an episode until its window closes, so a
 //! watcher crash does not lose it.
 

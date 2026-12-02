@@ -25,22 +25,25 @@ use crate::paths;
 use crate::pw::{self, Card, Node};
 use crate::store::{Incident, Store, kind};
 
+/// One shared correlation window. A pending episode, an episode fold, and a
+/// journal line all use these two seconds.
+const WINDOW_SECONDS: i64 = 2;
 /// Attach journal lines within this many seconds of a row.
-const CONTEXT_SECONDS: i64 = 1;
+const CONTEXT_SECONDS: i64 = WINDOW_SECONDS;
 /// How long the journal buffer keeps lines.
 const CONTEXT_BUFFER_SECONDS: i64 = 10;
 /// Cap on buffered journal lines, in case the journal is noisy.
 const CONTEXT_LINES: usize = 500;
-/// A pending episode waits until the end of the next second, so a teardown
-/// that starts in the next second can cancel it.
-const PENDING_SECONDS: i64 = 2;
+/// A pending episode waits for the shared window, so a teardown that starts
+/// inside it can cancel the episode.
+const PENDING_SECONDS: i64 = WINDOW_SECONDS;
 /// The healthy profile and codec. A return to these is a repair, not a
 /// deviation, so it writes no row.
 const TARGET_PROFILE: &str = "a2dp-sink-sbc";
 const TARGET_CODEC: &str = "sbc";
 /// A profile selection can arrive as a profile change and a codec change, in
 /// either order. Fold the two within the same window a pending episode waits.
-const FOLD_SECONDS: i64 = PENDING_SECONDS;
+const FOLD_SECONDS: i64 = WINDOW_SECONDS;
 /// A stream that is at least this far below the right channel is corrected.
 const CORRECTED_DB: f64 = -6.0;
 /// A correction that moves toward flat by this much is a deviation.
@@ -1707,9 +1710,9 @@ impl<'a> Observer<'a> {
     }
 
     fn has_pending(&self, card_id: u64, at_unix: i64) -> bool {
-        self.pending
-            .iter()
-            .any(|pending| pending.card_id == card_id && (pending.at_unix - at_unix).abs() <= 1)
+        self.pending.iter().any(|pending| {
+            pending.card_id == card_id && (pending.at_unix - at_unix).abs() <= CONTEXT_SECONDS
+        })
     }
 
     /// An off episode suppresses the balance check, because the card is silent
@@ -2613,6 +2616,60 @@ mod tests {
     }
 
     #[test]
+    fn a_transport_burst_across_two_seconds_is_one_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 5))
+            .unwrap();
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 7))
+            .unwrap();
+        observer.flush_pending(T + 9).unwrap();
+
+        let rows = recorded(&store);
+        let row = only(&rows, kind::TRANSPORT_FAILURE);
+        assert_eq!(row.at_unix, T + 5);
+        assert_eq!(
+            row.journal
+                .as_deref()
+                .unwrap()
+                .matches("Failure in Bluetooth audio transport")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_transport_burst_across_two_seconds_after_the_first_row_is_one_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 5))
+            .unwrap();
+        // The loop flushes at the deadline before it reads the next line.
+        observer.flush_pending(T + 7).unwrap();
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 7))
+            .unwrap();
+        observer.flush_pending(T + 9).unwrap();
+
+        let rows = recorded(&store);
+        let row = only(&rows, kind::TRANSPORT_FAILURE);
+        assert_eq!(row.at_unix, T + 5);
+        assert_eq!(
+            row.journal
+                .as_deref()
+                .unwrap()
+                .matches("Failure in Bluetooth audio transport")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn a_sco_line_on_teardown_records_nothing() {
         let (_dir, store) = store();
         let mut observer = baseline(&store, WITH_EARBUDS, T);
@@ -2651,33 +2708,7 @@ mod tests {
     }
 
     #[test]
-    fn journal_context_within_one_second_is_attached() {
-        let (_dir, store) = store();
-        let mut observer = baseline(&store, WITH_EARBUDS, T);
-        let objects = dump(WITH_EARBUDS);
-
-        let mut card = object(&objects, 98);
-        set(
-            &mut card,
-            "/info/params/Profile/0/name",
-            json!("headset-head-unit"),
-        );
-        observer.on_monitor(&[card], T + 5, false).unwrap();
-        observer
-            .on_journal(journal_at("terminated unexpectedly", T + 6))
-            .unwrap();
-
-        let row = only(&recorded(&store), kind::PROFILE_CHANGE);
-        assert!(
-            row.journal
-                .as_deref()
-                .unwrap()
-                .contains("terminated unexpectedly")
-        );
-    }
-
-    #[test]
-    fn journal_context_two_seconds_later_is_not_attached() {
+    fn journal_context_at_the_window_edge_is_attached() {
         let (_dir, store) = store();
         let mut observer = baseline(&store, WITH_EARBUDS, T);
         let objects = dump(WITH_EARBUDS);
@@ -2691,6 +2722,32 @@ mod tests {
         observer.on_monitor(&[card], T + 5, false).unwrap();
         observer
             .on_journal(journal_at("terminated unexpectedly", T + 7))
+            .unwrap();
+
+        let row = only(&recorded(&store), kind::PROFILE_CHANGE);
+        assert!(
+            row.journal
+                .as_deref()
+                .unwrap()
+                .contains("terminated unexpectedly")
+        );
+    }
+
+    #[test]
+    fn journal_context_after_the_window_is_not_attached() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        let mut card = object(&objects, 98);
+        set(
+            &mut card,
+            "/info/params/Profile/0/name",
+            json!("headset-head-unit"),
+        );
+        observer.on_monitor(&[card], T + 5, false).unwrap();
+        observer
+            .on_journal(journal_at("terminated unexpectedly", T + 8))
             .unwrap();
 
         let row = only(&recorded(&store), kind::PROFILE_CHANGE);
@@ -3049,7 +3106,7 @@ mod tests {
         assert_eq!(recorded(&store).len(), 1, "the off row is written");
 
         // The card is still off. This line is part of that off episode, even
-        // though it is outside the one-second context window.
+        // though it is outside the two-second context window.
         observer
             .on_journal(journal_at("Failure in Bluetooth audio transport", T + 8))
             .unwrap();
@@ -3079,8 +3136,8 @@ mod tests {
         observer.on_monitor(&[card], T + 5, false).unwrap();
         assert!(recorded(&store).is_empty(), "the off row is pending");
 
-        // At the deadline the line is two seconds from the pending start, so
-        // the one-second context window does not cover it.
+        // The line arrives at the pending deadline. The card is off, so the
+        // line joins the off episode even before its row is written.
         observer
             .on_journal(journal_at("Failure in Bluetooth audio transport", T + 7))
             .unwrap();
