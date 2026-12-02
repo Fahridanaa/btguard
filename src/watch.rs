@@ -897,6 +897,19 @@ impl Pending {
     }
 }
 
+/// One off episode of a card. The episode starts when the card goes off and
+/// ends when it returns. Journal lines arrive in delivery order, not time
+/// order, so the episode keeps its window as a target for a late line.
+#[derive(Debug, Clone)]
+struct OffEpisode {
+    /// The row that the episode wrote, if it wrote one.
+    row: Option<i64>,
+    /// When the card went off.
+    start_unix: i64,
+    /// When the card returned, or `None` while it is still off.
+    end_unix: Option<i64>,
+}
+
 #[derive(Debug, Clone)]
 struct StreamLevels {
     volumes: Vec<f64>,
@@ -926,9 +939,10 @@ pub struct Observer<'a> {
     /// Profile and codec rows that a later event can still fold into.
     profile_rows: Vec<RecentCardRow>,
     codec_rows: Vec<RecentCardRow>,
-    /// The written off row per card. A transport line while the card stays
-    /// off belongs to that row, not to a new incident.
-    off_rows: HashMap<u64, i64>,
+    /// The off episode per card, with the row it wrote. A transport line
+    /// whose journal time is inside the episode belongs to that row, even
+    /// when the watcher processes it after the return.
+    off_episodes: HashMap<u64, OffEpisode>,
     /// Cards with a pending episode restored from a previous watcher. The
     /// first snapshot must not start a second episode for them.
     restored: HashSet<u64>,
@@ -952,7 +966,7 @@ impl<'a> Observer<'a> {
             last_codecs: HashMap::new(),
             profile_rows: Vec::new(),
             codec_rows: Vec::new(),
-            off_rows: HashMap::new(),
+            off_episodes: HashMap::new(),
             restored: HashSet::new(),
             initialized: false,
         }
@@ -1044,9 +1058,13 @@ impl<'a> Observer<'a> {
             self.start_off_pending(&card, at_unix)?;
         }
         for id in off_ended {
-            // A return to audio cancels the off episode, not a pending row
-            // that a journal line already proved.
-            self.off_rows.remove(&id);
+            // A return to audio ends the off episode and its balance
+            // suppression, not a pending row that a journal line already
+            // proved. The window stays until `prune`, so a line that the
+            // watcher receives late can still join the off row.
+            if let Some(episode) = self.off_episodes.get_mut(&id) {
+                episode.end_unix = Some(at_unix);
+            }
             self.cancel_off_pending(id, at_unix)?;
         }
 
@@ -1129,15 +1147,11 @@ impl<'a> Observer<'a> {
         }
 
         if matches!(trigger, kind::TRANSPORT_FAILURE | kind::SCO_ORPHAN)
-            && self
-                .cards
-                .get(&card_id)
-                .and_then(|card| card.profile.as_deref())
-                == Some("off")
             && self.attach_teardown_to_off(card_id, &line)?
         {
-            // The card is still off, so this teardown line is part of that
-            // off episode, even when the line is outside the context window.
+            // The line's journal time is inside an off episode, even when the
+            // watcher receives it after the return or outside the context
+            // window. It belongs to that episode, not to a new incident.
             self.append_to_recent(line.at_unix, &line.message, None)?;
             self.prune(line.at_unix);
             return Ok(());
@@ -1184,7 +1198,16 @@ impl<'a> Observer<'a> {
                     });
                 }
                 if pending.is_off() {
-                    self.off_rows.insert(pending.card_id, id);
+                    // A disconnect may already have ended the episode; the
+                    // row is still the target for a late line.
+                    self.off_episodes
+                        .entry(pending.card_id)
+                        .or_insert_with(|| OffEpisode {
+                            row: None,
+                            start_unix: pending.incident.at_unix,
+                            end_unix: None,
+                        })
+                        .row = Some(id);
                 }
                 eprintln!(
                     "btguard watch: {} at {}",
@@ -1326,10 +1349,13 @@ impl<'a> Observer<'a> {
             };
 
             if disconnected {
-                // A normal disconnect is not an incident. It cancels a
-                // teardown episode, but a journal line already proved a
-                // deviation, and the model keeps that pending record.
-                self.off_rows.remove(id);
+                // A normal disconnect is not an incident. It ends the off
+                // episode and cancels a teardown episode, but a journal line
+                // already proved a deviation, and the model keeps that
+                // pending record.
+                if let Some(episode) = self.off_episodes.get_mut(id) {
+                    episode.end_unix = Some(at_unix);
+                }
                 self.cancel_teardown_pending(*id, at_unix)?;
                 self.disconnects.push((*id, at_unix));
                 eprintln!("btguard watch: disconnected {}", old.name);
@@ -1620,8 +1646,16 @@ impl<'a> Observer<'a> {
     }
 
     fn start_off_pending(&mut self, card: &Card, at_unix: i64) -> Result<()> {
-        // A new off episode is not the episode whose row is already written.
-        self.off_rows.remove(&card.id);
+        // A new off episode replaces the previous window. The journal buffer
+        // is short, so only the newest off of a card is a target.
+        self.off_episodes.insert(
+            card.id,
+            OffEpisode {
+                row: None,
+                start_unix: at_unix,
+                end_unix: None,
+            },
+        );
         if let Some(pending) = self
             .pending
             .iter_mut()
@@ -1720,16 +1754,28 @@ impl<'a> Observer<'a> {
     /// episode may still be pending or its row may already be written. A
     /// journal-proven transport or SCO row must not hide a balance drift.
     fn in_off_episode(&self, card_id: u64) -> bool {
-        self.off_rows.contains_key(&card_id)
+        self.off_episodes
+            .get(&card_id)
+            .is_some_and(|episode| episode.end_unix.is_none())
             || self
                 .pending
                 .iter()
                 .any(|pending| pending.card_id == card_id && pending.is_off())
     }
 
-    /// Attach a teardown line to the off episode of a card that is still
-    /// off. The episode may still be pending, or its row may be written.
+    /// Attach a teardown line to the off episode whose window holds the
+    /// line's journal time. The episode may still be pending, its row may be
+    /// written, or its off may have made no row. A line timestamped after the
+    /// return is not part of the off.
     fn attach_teardown_to_off(&mut self, card_id: u64, line: &JournalLine) -> Result<bool> {
+        let Some(episode) = self.off_episodes.get(&card_id) else {
+            return Ok(false);
+        };
+        let (start_unix, end_unix, row) = (episode.start_unix, episode.end_unix, episode.row);
+        if line.at_unix < start_unix || end_unix.is_some_and(|end| line.at_unix > end) {
+            return Ok(false);
+        }
+
         if let Some(pending) = self
             .pending
             .iter_mut()
@@ -1753,10 +1799,10 @@ impl<'a> Observer<'a> {
             return Ok(true);
         }
 
-        let Some(id) = self.off_rows.get(&card_id).copied() else {
-            return Ok(false);
-        };
-        self.store.append_journal(id, &line.message)?;
+        if let Some(id) = row {
+            self.store.append_journal(id, &line.message)?;
+        }
+        // With no row, the off was silent and the line is dropped.
         Ok(true)
     }
 
@@ -1917,6 +1963,10 @@ impl<'a> Observer<'a> {
         self.profile_rows.retain(|row| row.at_unix >= cutoff);
         self.codec_rows.retain(|row| row.at_unix >= cutoff);
         self.disconnects.retain(|(_, at)| *at >= cutoff);
+        // An ended off episode stays a target for a late line for the same
+        // grace period as the journal buffer.
+        self.off_episodes
+            .retain(|_, episode| episode.end_unix.is_none_or(|end| end >= cutoff));
     }
 }
 
@@ -3123,6 +3173,91 @@ mod tests {
                 .unwrap()
                 .contains("Failure in Bluetooth audio transport")
         );
+    }
+
+    #[test]
+    fn a_late_transport_line_inside_the_off_joins_the_off_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 5, false).unwrap();
+        observer.flush_pending(T + 7).unwrap();
+        assert_eq!(recorded(&store).len(), 1, "the off row is written");
+
+        // The card returns before the watcher receives a line whose journal
+        // time is inside the off.
+        observer
+            .on_monitor(&[object(&objects, 98)], T + 9, false)
+            .unwrap();
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 8))
+            .unwrap();
+        observer.flush_pending(T + 11).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(rows.len(), 1, "rows: {rows:#?}");
+        assert_eq!(count(&rows, kind::TRANSPORT_FAILURE), 0);
+        let row = only(&rows, kind::PROFILE_CHANGE);
+        assert_eq!(row.profile_after.as_deref(), Some("off"));
+        assert!(
+            row.journal
+                .as_deref()
+                .unwrap()
+                .contains("Failure in Bluetooth audio transport")
+        );
+    }
+
+    #[test]
+    fn a_late_transport_line_during_an_off_without_a_row_is_dropped() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 5, false).unwrap();
+        // The return cancels the pending episode, so the off makes no row.
+        observer
+            .on_monitor(&[object(&objects, 98)], T + 6, false)
+            .unwrap();
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 5))
+            .unwrap();
+        observer.flush_pending(T + 8).unwrap();
+
+        assert!(
+            recorded(&store).is_empty(),
+            "an off without a row must not leave a transport row"
+        );
+    }
+
+    #[test]
+    fn a_late_transport_line_after_the_return_is_a_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 5, false).unwrap();
+        observer.flush_pending(T + 7).unwrap();
+        observer
+            .on_monitor(&[object(&objects, 98)], T + 9, false)
+            .unwrap();
+
+        // The line is timestamped after the return, so it is a new incident.
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 10))
+            .unwrap();
+        observer.flush_pending(T + 12).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(rows.len(), 2, "rows: {rows:#?}");
+        let row = only(&rows, kind::TRANSPORT_FAILURE);
+        assert_eq!(row.at_unix, T + 10);
     }
 
     #[test]
