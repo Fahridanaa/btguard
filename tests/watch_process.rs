@@ -157,6 +157,28 @@ fn wait_for_lines(path: &Path, count: usize, timeout: Duration) -> Vec<String> {
     }
 }
 
+fn wait_for_rows(state: &Path, count: usize, timeout: Duration) -> Vec<(String, String)> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rows = rows_now(state);
+        if rows.len() >= count || Instant::now() >= deadline {
+            return rows;
+        }
+        sleep(Duration::from_millis(100));
+    }
+}
+
+fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) || Instant::now() >= deadline {
+            return text;
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
 fn pending_now(state: &Path) -> i64 {
     let path = db_path(state);
     if !path.exists() {
@@ -190,6 +212,23 @@ const MONITOR_THAT_STAYS: &str = r#"#!/bin/bash
 dir="${BTGUARD_FAKE_DIR:?}"
 echo "pw-dump $*" >> "$dir/pw-dump.args"
 cat "$BTGUARD_FIXTURE"
+sleep 60
+"#;
+
+// Go off once, then stay off. A restarted watcher sees the off array first,
+// because the card did not return during the downtime.
+const MONITOR_THAT_GOES_OFF_AND_STAYS: &str = r#"#!/bin/bash
+dir="${BTGUARD_FAKE_DIR:?}"
+echo "pw-dump $*" >> "$dir/pw-dump.args"
+off="$(dirname "$BTGUARD_FIXTURE")/pw-dump-bluez-off-synthetic.json"
+if [ -f "$dir/card-off" ]; then
+    cat "$off"
+    sleep 60
+fi
+cat "$BTGUARD_FIXTURE"
+sleep 1
+touch "$dir/card-off"
+cat "$off"
 sleep 60
 "#;
 
@@ -370,6 +409,45 @@ fn a_crash_inside_the_pending_window_keeps_the_transport_row() {
         args.contains("--after-cursor=s=test;i=1"),
         "the restart must resume after the trigger line: {args}"
     );
+    drop(dir);
+}
+
+#[test]
+fn a_restart_while_the_card_is_off_does_not_write_a_second_off_row() {
+    let (dir, bin, state, fake) = setup(MONITOR_THAT_GOES_OFF_AND_STAYS, JOURNAL_THAT_STAYS);
+    let first = spawn_watcher(&bin, &state, &fake);
+
+    let rows = wait_for_rows(&state, 1, Duration::from_secs(10));
+    if rows.len() != 1 {
+        let log = fs::read_to_string(fake.join("watcher.log")).unwrap_or_default();
+        panic!("the first watcher did not write the off row: {rows:#?}; log:\n{log}");
+    }
+    assert_eq!(rows[0].0, "profile-change");
+
+    // SIGKILL: the open episode must already be on disk, not in memory.
+    drop(first);
+
+    let second = spawn_watcher(&bin, &state, &fake);
+    // Wait for the second watcher's baseline, then past the pending window.
+    let log = wait_for_file_contains(
+        &fake.join("watcher.log"),
+        "baseline:",
+        Duration::from_secs(5),
+    );
+    if !log.contains("baseline:") {
+        panic!("the second watcher did not take a baseline; log:\n{log}");
+    }
+    sleep(Duration::from_secs(3));
+    let rows = rows_now(&state);
+    let log = fs::read_to_string(fake.join("watcher.log")).unwrap_or_default();
+    stop(second);
+
+    assert_eq!(
+        rows.len(),
+        1,
+        "a restart while the card is off wrote a second row: {rows:#?}; log:\n{log}"
+    );
+    assert_eq!(rows[0].0, "profile-change");
     drop(dir);
 }
 

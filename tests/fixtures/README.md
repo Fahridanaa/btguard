@@ -64,6 +64,20 @@ pw-dump | jq '[.[] | select(.id==0 or .id==42 or .id==74 or .id==76 or .id==78 o
 | 83, 86 | Links `94 -> 88` |
 | 92, 106 | Links `95 -> 94` |
 
+## pw-dump-bluez-off-synthetic.json
+
+A one-array snapshot of card `98` on profile `off`, used by the process test
+that restarts the watcher while the card is off. The card object is the real
+one from `pw-monitor-live.jsonl` (the array that follows the disconnect); the
+wrapper is synthetic because a full `pw-dump` of that state was not captured.
+The field values are not edited.
+
+```sh
+jq -c 'select(length == 1 and .[0].id == 98
+       and .[0].info.params.Profile[0].name == "off")' \
+  tests/fixtures/pw-monitor-live.jsonl
+```
+
 ## journal-bluetooth.jsonl
 
 Nine real `journalctl --output=json` lines from 2026-10-20 to 2026-11-19,
