@@ -4,7 +4,9 @@
 //! codec around it, and the journal lines from the same window. The
 //! `pending_incidents` table holds an episode until its window closes, so a
 //! watcher crash does not lose it. The `off_episodes` table holds a written
-//! off row until its card returns, so a restart does not write a second one.
+//! off row until its card returns, so a restart does not write a second one;
+//! `off_episode_levels` holds that episode's pre-off stream levels, so the
+//! return can still be judged against them.
 
 use std::path::Path;
 
@@ -80,6 +82,13 @@ const OFF_EPISODE_V4_COLUMNS: [(&str, Affinity, bool); 3] = [
     ("start_unix", Affinity::Integer, false),
 ];
 
+/// The columns version 4 expects for `off_episode_levels`. The levels are a
+/// JSON array in one value, because the watcher's stream shape is its own.
+const OFF_LEVEL_COLUMNS: [(&str, Affinity, bool); 2] = [
+    ("card_id", Affinity::Integer, true),
+    ("levels", Affinity::Text, true),
+];
+
 /// A pending episode must survive a watcher crash inside its teardown
 /// window. The unique key makes a replayed journal line idempotent.
 const SCHEMA_V2: &str = r#"
@@ -113,8 +122,18 @@ CREATE TABLE IF NOT EXISTS off_episodes (
 /// A transport row folded into an off episode keeps the transport time, not
 /// the off transition. The marker must keep the transition, or a restarted
 /// watcher treats a line before the off as part of it.
-const SCHEMA_V4: &str = r#"
+const SCHEMA_V4_START: &str = r#"
 ALTER TABLE off_episodes ADD COLUMN start_unix INTEGER;
+"#;
+
+/// A restart during the off loses the in-memory stream levels, so the return
+/// would be compared with the flat level during the off. Keep the pre-off
+/// levels beside the marker. A v3 database gains only this table.
+const SCHEMA_V4_LEVELS: &str = r#"
+CREATE TABLE IF NOT EXISTS off_episode_levels (
+    card_id INTEGER NOT NULL UNIQUE,
+    levels  TEXT    NOT NULL
+);
 "#;
 
 /// The incident kinds this tool records. Keep the list in sync with the README.
@@ -150,13 +169,15 @@ pub struct PendingRow {
 }
 
 /// A written off row whose card has not returned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OffEpisodeRow {
     pub card_id: u64,
     pub row_id: i64,
     /// The off transition, which starts the open episode. For a version 3
     /// marker it is the row time, which is the transport time when one folded.
     pub start_unix: i64,
+    /// The pre-off stream levels, as the watcher encoded them.
+    pub levels: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,12 +273,19 @@ enum OffEpisodeTable {
     WrongShape,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OffLevelTable {
+    Missing,
+    V4,
+    WrongShape,
+}
+
 /// Bring the database to the current schema version.
 ///
 /// A table that cannot serve its contract is never dropped. It is renamed and
 /// left beside the new table, so its rows stay available for recovery. A
-/// version 1 database gains the pending table and the off episode table in
-/// the same step.
+/// version 1 database gains the pending table, the off episode table, and the
+/// off episode levels table in the same step.
 fn prepare_schema(conn: &mut Connection, path: &Path) -> Result<()> {
     let version = user_version(conn)?;
     check_schema_version(path, version)?;
@@ -265,6 +293,7 @@ fn prepare_schema(conn: &mut Connection, path: &Path) -> Result<()> {
         && incidents_table(conn)? == IncidentsTable::V1
         && pending_table(conn)? == PendingTable::V2
         && off_episode_table(conn)? == OffEpisodeTable::V4
+        && off_level_table(conn)? == OffLevelTable::V4
     {
         return Ok(());
     }
@@ -296,6 +325,12 @@ fn prepare_schema(conn: &mut Connection, path: &Path) -> Result<()> {
             "btguard: the off episode table had an unexpected shape; moved it to {legacy} and kept its rows"
         );
     }
+    if off_level_table(&transaction)? == OffLevelTable::WrongShape {
+        let legacy = quarantine_off_levels(&transaction)?;
+        eprintln!(
+            "btguard: the off episode levels table had an unexpected shape; moved it to {legacy} and kept its rows"
+        );
+    }
 
     transaction
         .execute_batch(SCHEMA_V1)
@@ -308,12 +343,16 @@ fn prepare_schema(conn: &mut Connection, path: &Path) -> Result<()> {
         .context("create the off episode schema")?;
     // A version 1 or 2 database creates the table above; a version 3
     // database already has it. Either way it gains the off transition here,
-    // under the same write lock.
+    // under the same write lock. A v4 database from the other migration has
+    // the column already and skips it.
     if off_episode_table(&transaction)? == OffEpisodeTable::V3 {
         transaction
-            .execute_batch(SCHEMA_V4)
+            .execute_batch(SCHEMA_V4_START)
             .context("add the off episode start column")?;
     }
+    transaction
+        .execute_batch(SCHEMA_V4_LEVELS)
+        .context("create the off episode levels schema")?;
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction
         .commit()
@@ -403,6 +442,30 @@ fn off_episode_table(conn: &Connection) -> Result<OffEpisodeTable> {
             }
         }
         Some(other) => bail!("the database has a {other} named off_episodes, not a table"),
+    }
+}
+
+fn off_level_table(conn: &Connection) -> Result<OffLevelTable> {
+    let object_type: Option<String> = conn
+        .query_row(
+            "SELECT type FROM sqlite_master WHERE name = 'off_episode_levels' COLLATE NOCASE",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    match object_type.as_deref() {
+        None => Ok(OffLevelTable::Missing),
+        Some("table") => {
+            if columns_match(conn, "off_episode_levels", &OFF_LEVEL_COLUMNS)?
+                && has_unique_key(conn, "off_episode_levels", &["card_id"])?
+            {
+                Ok(OffLevelTable::V4)
+            } else {
+                Ok(OffLevelTable::WrongShape)
+            }
+        }
+        Some(other) => bail!("the database has a {other} named off_episode_levels, not a table"),
     }
 }
 
@@ -537,6 +600,12 @@ fn quarantine_off_episodes(conn: &Connection) -> Result<String> {
     rename_table(conn, "off_episodes")
 }
 
+/// Move the wrong-shape `off_episode_levels` table to a free
+/// `off_episode_levels_legacy*` name.
+fn quarantine_off_levels(conn: &Connection) -> Result<String> {
+    rename_table(conn, "off_episode_levels")
+}
+
 fn rename_table(conn: &Connection, table: &str) -> Result<String> {
     let legacy = next_legacy_name(conn, table)?;
     conn.execute_batch(&format!("ALTER TABLE \"{table}\" RENAME TO \"{legacy}\""))
@@ -593,6 +662,28 @@ fn upsert_off_episode(conn: &Connection, card_id: u64, row_id: i64, start_unix: 
              start_unix = excluded.start_unix",
         params![card_id as i64, row_id, start_unix],
     )?;
+    Ok(())
+}
+
+/// Store the pre-off levels with the marker, or clear a stale value when the
+/// episode has none.
+fn upsert_off_levels(conn: &Connection, card_id: u64, levels: Option<&str>) -> Result<()> {
+    match levels {
+        Some(levels) => {
+            conn.execute(
+                "INSERT INTO off_episode_levels (card_id, levels)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(card_id) DO UPDATE SET levels = excluded.levels",
+                params![card_id as i64, levels],
+            )?;
+        }
+        None => {
+            conn.execute(
+                "DELETE FROM off_episode_levels WHERE card_id = ?1",
+                params![card_id as i64],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -685,41 +776,53 @@ impl Store {
         Ok(incident_id)
     }
 
-    /// Move an off episode into the incident log and open its marker in one
-    /// transaction. A crash then leaves either a pending row, or an incident
-    /// row with a marker, never an off row that the next watcher cannot see.
-    /// The marker keeps the off transition, not the folded transport time.
+    /// Move an off episode into the incident log, open its marker, and save
+    /// the pre-off levels in one transaction. The marker keeps the off
+    /// transition, not the folded transport time. A crash then leaves either
+    /// a pending row, or an incident row with a marker and its levels, never
+    /// an off row that the next watcher cannot judge.
     pub fn promote_off_pending(
         &self,
         id: i64,
         card_id: u64,
         start_unix: i64,
         incident: &Incident,
+        levels: Option<&str>,
     ) -> Result<i64> {
         let transaction = self.conn.unchecked_transaction()?;
         let incident_id = insert_incident(&transaction, incident)?;
         transaction.execute("DELETE FROM pending_incidents WHERE id = ?1", [id])?;
         upsert_off_episode(&transaction, card_id, incident_id, start_unix)?;
+        upsert_off_levels(&transaction, card_id, levels)?;
         transaction.commit()?;
         Ok(incident_id)
     }
 
-    /// A return or a disconnect ends the card's off episode.
+    /// A return or a disconnect ends the card's off episode, and its saved
+    /// levels are no longer a target.
     pub fn drop_off_episode(&self, card_id: u64) -> Result<()> {
-        self.conn.execute(
+        let transaction = self.conn.unchecked_transaction()?;
+        transaction.execute(
             "DELETE FROM off_episodes WHERE card_id = ?1",
             params![card_id as i64],
         )?;
+        transaction.execute(
+            "DELETE FROM off_episode_levels WHERE card_id = ?1",
+            params![card_id as i64],
+        )?;
+        transaction.commit()?;
         Ok(())
     }
 
-    /// The off episodes whose card has not returned. A version 3 marker has
-    /// no off transition, so its row time is the fallback.
+    /// The off episodes whose card has not returned, with their pre-off
+    /// levels. A version 3 marker has no off transition, so its row time is
+    /// the fallback.
     pub fn load_off_episodes(&self) -> Result<Vec<OffEpisodeRow>> {
         let mut statement = self.conn.prepare(
-            "SELECT o.card_id, o.row_id, COALESCE(o.start_unix, i.at_unix)
+            "SELECT o.card_id, o.row_id, COALESCE(o.start_unix, i.at_unix), l.levels
              FROM off_episodes o
              JOIN incidents i ON i.id = o.row_id
+             LEFT JOIN off_episode_levels l ON l.card_id = o.card_id
              ORDER BY o.card_id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -727,6 +830,7 @@ impl Store {
                 card_id: row.get::<_, i64>(0)? as u64,
                 row_id: row.get(1)?,
                 start_unix: row.get(2)?,
+                levels: row.get(3)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1058,17 +1162,18 @@ mod tests {
     }
 
     #[test]
-    fn an_open_off_episode_survives_a_reopen() {
+    fn an_open_off_episode_survives_a_reopen_with_its_levels() {
         let (dir, store) = store();
         let mut incident = sample(1_700_000_000, kind::PROFILE_CHANGE);
         incident.profile_after = Some("off".to_owned());
         let pending_id = store
             .save_pending(98, 1_700_000_002, false, &incident)
             .unwrap();
+        let levels = r#"[{"node":74,"volumes":[0.19952,1.0],"map":["FL","FR"]}]"#;
 
         // The row keeps the transport time; the marker keeps the transition.
         let row_id = store
-            .promote_off_pending(pending_id, 98, 1_700_000_002, &incident)
+            .promote_off_pending(pending_id, 98, 1_700_000_002, &incident, Some(levels))
             .unwrap();
         assert!(store.load_pending().unwrap().is_empty());
         assert_eq!(
@@ -1076,7 +1181,8 @@ mod tests {
             vec![OffEpisodeRow {
                 card_id: 98,
                 row_id,
-                start_unix: 1_700_000_002
+                start_unix: 1_700_000_002,
+                levels: Some(levels.to_owned()),
             }]
         );
         drop(store);
@@ -1087,7 +1193,8 @@ mod tests {
             vec![OffEpisodeRow {
                 card_id: 98,
                 row_id,
-                start_unix: 1_700_000_002
+                start_unix: 1_700_000_002,
+                levels: Some(levels.to_owned()),
             }]
         );
 
@@ -1127,6 +1234,7 @@ mod tests {
                 card_id: 98,
                 row_id,
                 start_unix: 1_700_000_005,
+                levels: None,
             }],
             "a v3 marker has no off transition, so its row time is the fallback"
         );
@@ -1139,6 +1247,58 @@ mod tests {
             .query_row("SELECT start_unix FROM off_episodes", [], |row| row.get(0))
             .unwrap();
         assert_eq!(start, None, "the old marker has no off transition");
+        let levels_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'off_episode_levels'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(levels_table, 1, "the v4 levels table must exist");
+    }
+
+    #[test]
+    fn a_v3_store_gains_the_off_level_table_and_keeps_its_episode() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("incidents.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.execute_batch(SCHEMA_V3).unwrap();
+            conn.execute(
+                "INSERT INTO incidents (at_unix, kind, profile_after)
+                 VALUES (?1, 'profile-change', 'off')",
+                params![1_700_000_000],
+            )
+            .unwrap();
+            let row_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO off_episodes (card_id, row_id) VALUES (98, ?1)",
+                params![row_id],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+        }
+
+        let store = Store::open(&path).expect("upgrade the store");
+        assert_eq!(
+            store.load_off_episodes().unwrap(),
+            vec![OffEpisodeRow {
+                card_id: 98,
+                row_id: 1,
+                start_unix: 1_700_000_000,
+                levels: None,
+            }]
+        );
+        drop(store);
+
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]
