@@ -908,12 +908,59 @@ struct OffEpisode {
     start_unix: i64,
     /// When the card returned, or `None` while it is still off.
     end_unix: Option<i64>,
+    /// The streams' levels just before the off. The store keeps them with the
+    /// written row, so a restart can still judge the return against them.
+    levels: Vec<(u64, StreamLevels)>,
 }
 
 #[derive(Debug, Clone)]
 struct StreamLevels {
     volumes: Vec<f64>,
     map: Vec<String>,
+}
+
+/// Encode the pre-off stream levels for the store. An episode with no stream
+/// saves nothing, so the return cannot invent a drift.
+fn encode_levels(levels: &[(u64, StreamLevels)]) -> Option<String> {
+    if levels.is_empty() {
+        return None;
+    }
+    let saved: Vec<Value> = levels
+        .iter()
+        .map(|(node, level)| {
+            serde_json::json!({
+                "node": node,
+                "volumes": level.volumes,
+                "map": level.map,
+            })
+        })
+        .collect();
+    Some(Value::Array(saved).to_string())
+}
+
+/// Read back what `encode_levels` wrote. A value this build cannot read is
+/// dropped, never a reason to refuse the incident log.
+fn decode_levels(raw: &str) -> Option<Vec<(u64, StreamLevels)>> {
+    let saved = serde_json::from_str::<Vec<Value>>(raw).ok()?;
+    saved
+        .into_iter()
+        .map(|entry| {
+            let node = entry.get("node")?.as_u64()?;
+            let volumes = entry
+                .get("volumes")?
+                .as_array()?
+                .iter()
+                .map(Value::as_f64)
+                .collect::<Option<Vec<_>>>()?;
+            let map = entry
+                .get("map")?
+                .as_array()?
+                .iter()
+                .map(|channel| channel.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?;
+            Some((node, StreamLevels { volumes, map }))
+        })
+        .collect()
 }
 
 pub struct Observer<'a> {
@@ -989,12 +1036,24 @@ impl<'a> Observer<'a> {
         }
         for row in self.store.load_off_episodes()? {
             self.restored.insert(row.card_id);
+            let levels = row
+                .levels
+                .as_deref()
+                .and_then(decode_levels)
+                .unwrap_or_default();
+            // Seed the first snapshot with the levels from before the off.
+            // The card may be silent and flat now; without this, its return
+            // would be compared with the flat level during the off.
+            for (node, level) in &levels {
+                self.volumes.insert(*node, level.clone());
+            }
             self.off_episodes.insert(
                 row.card_id,
                 OffEpisode {
                     row: Some(row.row_id),
                     start_unix: row.start_unix,
                     end_unix: None,
+                    levels,
                 },
             );
         }
@@ -1225,11 +1284,17 @@ impl<'a> Observer<'a> {
                         .and_then(|card| card.profile.as_deref())
                         == Some("off");
                 let id = if open_off {
-                    // The off row and its open marker must commit together.
+                    // The off row, its open marker, and the levels from
+                    // before the off must commit together.
+                    let levels = self
+                        .off_episodes
+                        .get(&pending.card_id)
+                        .and_then(|episode| encode_levels(&episode.levels));
                     self.store.promote_off_pending(
                         pending.store_id,
                         pending.card_id,
                         &pending.incident,
+                        levels.as_deref(),
                     )?
                 } else {
                     self.store
@@ -1260,6 +1325,7 @@ impl<'a> Observer<'a> {
                                 row: None,
                                 start_unix: pending.incident.at_unix,
                                 end_unix: None,
+                                levels: Vec::new(),
                             });
                     episode.row = Some(id);
                     if !open_off && episode.end_unix.is_none() {
@@ -1632,17 +1698,19 @@ impl<'a> Observer<'a> {
             let card_id =
                 sink.and_then(|sink| self.nodes.get(&sink).and_then(|node| node.device_id));
 
-            if !baseline
-                && let Some(card_id) = card_id
+            if let Some(card_id) = card_id
                 && self.in_off_episode(card_id)
             {
                 // The card is silent during the off, so a drift there is not
-                // meaningful. Keep the level from before the off, so a
-                // correction that is still lost when the card returns makes
-                // one row.
-                if let Some(old) = before.get(&node.id) {
-                    next.insert(node.id, old.clone());
-                }
+                // meaningful. Keep the level from before the off (restored
+                // from the store after a restart), so a correction that is
+                // still lost when the card returns makes one row.
+                let old = before
+                    .get(&node.id)
+                    .cloned()
+                    .or_else(|| self.saved_off_level(card_id, node.id))
+                    .unwrap_or_else(|| levels.clone());
+                next.insert(node.id, old);
                 continue;
             }
 
@@ -1718,13 +1786,20 @@ impl<'a> Observer<'a> {
 
     fn start_off_pending(&mut self, card: &Card, at_unix: i64) -> Result<()> {
         // A new off episode replaces the previous window. The journal buffer
-        // is short, so only the newest off of a card is a target.
+        // is short, so only the newest off of a card is a target. Keep the
+        // levels from before the off while the card is silent.
+        let levels: Vec<(u64, StreamLevels)> = self
+            .volumes
+            .iter()
+            .map(|(node, level)| (*node, level.clone()))
+            .collect();
         self.off_episodes.insert(
             card.id,
             OffEpisode {
                 row: None,
                 start_unix: at_unix,
                 end_unix: None,
+                levels,
             },
         );
         if let Some(pending) = self
@@ -1817,6 +1892,17 @@ impl<'a> Observer<'a> {
     fn has_pending(&self, card_id: u64, at_unix: i64) -> bool {
         self.pending.iter().any(|pending| {
             pending.card_id == card_id && (pending.at_unix - at_unix).abs() <= CONTEXT_SECONDS
+        })
+    }
+
+    /// The level a stream had before an off episode's card went off.
+    fn saved_off_level(&self, card_id: u64, node_id: u64) -> Option<StreamLevels> {
+        self.off_episodes.get(&card_id).and_then(|episode| {
+            episode
+                .levels
+                .iter()
+                .find(|(node, _)| *node == node_id)
+                .map(|(_, levels)| levels.clone())
         })
     }
 
@@ -3859,6 +3945,61 @@ mod tests {
 
         let row = only(&recorded(&store), kind::BALANCE_DRIFT);
         assert_eq!(row.at_unix, T + 9);
+        assert!(row.detail.as_deref().unwrap().contains("was lost"));
+    }
+
+    #[test]
+    fn a_balance_lost_during_an_off_is_one_row_after_a_restart() {
+        let (_dir, store) = store();
+        let objects = dump(WITH_STREAMS);
+
+        // The first watcher sees the correct balance, writes the off row, and
+        // then sees the stream lose its correction while the card is off.
+        let mut first = baseline(&store, WITH_STREAMS, T);
+        let mut off = object(&objects, 98);
+        set(&mut off, "/info/params/Profile/0/name", json!("off"));
+        first.on_monitor(&[off], T + 5, false).unwrap();
+        first.flush_pending(T + 7).unwrap();
+        assert_eq!(recorded(&store).len(), 1, "the off row is written");
+
+        let mut meiro = object(&objects, 74);
+        set(
+            &mut meiro,
+            "/info/params/Props/0/channelVolumes",
+            json!([1.0, 1.0]),
+        );
+        first.on_monitor(&[meiro.clone()], T + 8, false).unwrap();
+        drop(first);
+
+        // The second watcher starts while the card is still off. Its first
+        // snapshot is the whole graph, with the stream already flat.
+        let mut full = dump(WITH_STREAMS);
+        let card = full
+            .iter_mut()
+            .find(|object| object["id"] == json!(98))
+            .expect("the card");
+        set(card, "/info/params/Profile/0/name", json!("off"));
+        let stream = full
+            .iter_mut()
+            .find(|object| object["id"] == json!(74))
+            .expect("Meiro");
+        set(
+            stream,
+            "/info/params/Props/0/channelVolumes",
+            json!([1.0, 1.0]),
+        );
+        let mut restarted = Observer::new(&store);
+        restarted.restore_pending().unwrap();
+        restarted.on_monitor(&full, T + 9, true).unwrap();
+
+        // The card returns and the stream is still flat.
+        restarted
+            .on_monitor(&[object(&objects, 98)], T + 10, false)
+            .unwrap();
+        restarted.on_monitor(&[meiro], T + 11, false).unwrap();
+
+        let row = only(&recorded(&store), kind::BALANCE_DRIFT);
+        assert_eq!(row.at_unix, T + 10);
         assert!(row.detail.as_deref().unwrap().contains("was lost"));
     }
 

@@ -144,8 +144,9 @@ the row is written.
 **Off while connected.** A connected card on `off` is silent. The watcher holds
 the transition for the teardown window. If the card disconnects or returns to
 an audio profile, no row; if it stays off, one `profile-change` row. The open
-episode is saved with the row, so a watcher restart while the card is still off
-does not write a second one. The first array of a watcher start is the
+episode is saved with the row, and so are the stream levels from before the off,
+so a watcher restart while the card is still off neither writes a second row
+nor forgets the balance baseline. The first array of a watcher start is the
 baseline; a full array after a restart is reconciled against the old graph, so
 the restart itself does not invent rows.
 
@@ -187,10 +188,10 @@ the card stays connected records one row; see
 
 ## The incident table
 
-`src/store.rs` owns the schema. Version 3 keeps three tables: `incidents` for
-the rows, `pending_incidents` for episodes inside their window, and
-`off_episodes` for a written off row whose card has not returned. The
-`incidents` table is:
+`src/store.rs` owns the schema. Version 4 keeps four tables: `incidents` for
+the rows, `pending_incidents` for episodes inside their window, `off_episodes`
+for a written off row whose card has not returned, and `off_episode_levels`
+for that episode's stream levels from before the off. The `incidents` table is:
 
 | Column | Meaning |
 |---|---|
@@ -209,8 +210,9 @@ The database is `$XDG_STATE_HOME/bt-audio-guard/incidents.db`, or
 `~/.local/state/bt-audio-guard/incidents.db`. It uses WAL mode. The
 `pending_incidents` table holds an episode until its window closes; the
 `incidents` table holds only rows that survived the window; the `off_episodes`
-table holds a written off row until the card returns. The watcher keeps
-`journal.cursor` and `watch.lock` beside the database.
+table holds a written off row until the card returns, and
+`off_episode_levels` holds its balance baseline for the same time. The watcher
+keeps `journal.cursor` and `watch.lock` beside the database.
 
 ## Field notes
 
