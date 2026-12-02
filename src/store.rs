@@ -3,7 +3,8 @@
 //! The `incidents` table holds every row: a time, a kind, the profile and
 //! codec around it, and the journal lines from the same second. The
 //! `pending_incidents` table holds an episode until its window closes, so a
-//! watcher crash does not lose it.
+//! watcher crash does not lose it. The `off_episodes` table holds a written
+//! off row until its card returns, so a restart does not write a second one.
 
 use std::path::Path;
 
@@ -13,7 +14,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use crate::paths;
 
 /// Bump this when the schema changes, and add the migration below.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS incidents (
@@ -63,6 +64,14 @@ const PENDING_COLUMNS: [(&str, Affinity, bool); 12] = [
     ("from_journal", Affinity::Integer, true),
 ];
 
+/// The columns version 3 expects for `off_episodes`. The unique `card_id` is
+/// checked as an index, because the column must stay a plain value, not a
+/// rowid alias.
+const OFF_EPISODE_COLUMNS: [(&str, Affinity, bool); 2] = [
+    ("card_id", Affinity::Integer, true),
+    ("row_id", Affinity::Integer, true),
+];
+
 /// A pending episode must survive a watcher crash inside its teardown
 /// window. The unique key makes a replayed journal line idempotent.
 const SCHEMA_V2: &str = r#"
@@ -80,6 +89,16 @@ CREATE TABLE IF NOT EXISTS pending_incidents (
     deadline       INTEGER NOT NULL,
     from_journal   INTEGER NOT NULL,
     UNIQUE(card_id, at_unix, kind)
+);
+"#;
+
+/// A written off row must stay open across a watcher restart, or the next
+/// watcher sees the card still off and writes a second row for one episode.
+/// The unique `card_id` replaces the marker when a later episode writes.
+const SCHEMA_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS off_episodes (
+    card_id INTEGER NOT NULL UNIQUE,
+    row_id  INTEGER NOT NULL
 );
 "#;
 
@@ -113,6 +132,13 @@ pub struct PendingRow {
     pub deadline: i64,
     pub from_journal: bool,
     pub incident: Incident,
+}
+
+/// A written off row whose card has not returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OffEpisodeRow {
+    pub card_id: u64,
+    pub row_id: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,17 +226,26 @@ enum PendingTable {
     WrongShape,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OffEpisodeTable {
+    Missing,
+    V3,
+    WrongShape,
+}
+
 /// Bring the database to the current schema version.
 ///
 /// A table that cannot serve its contract is never dropped. It is renamed and
 /// left beside the new table, so its rows stay available for recovery. A
-/// version 1 database gains the pending table in the same step.
+/// version 1 database gains the pending table and the off episode table in
+/// the same step.
 fn prepare_schema(conn: &mut Connection, path: &Path) -> Result<()> {
     let version = user_version(conn)?;
     check_schema_version(path, version)?;
     if version == SCHEMA_VERSION
         && incidents_table(conn)? == IncidentsTable::V1
         && pending_table(conn)? == PendingTable::V2
+        && off_episode_table(conn)? == OffEpisodeTable::V3
     {
         return Ok(());
     }
@@ -236,6 +271,12 @@ fn prepare_schema(conn: &mut Connection, path: &Path) -> Result<()> {
             "btguard: the pending incidents table had an unexpected shape; moved it to {legacy} and kept its rows"
         );
     }
+    if off_episode_table(&transaction)? == OffEpisodeTable::WrongShape {
+        let legacy = quarantine_off_episodes(&transaction)?;
+        eprintln!(
+            "btguard: the off episode table had an unexpected shape; moved it to {legacy} and kept its rows"
+        );
+    }
 
     transaction
         .execute_batch(SCHEMA_V1)
@@ -243,6 +284,9 @@ fn prepare_schema(conn: &mut Connection, path: &Path) -> Result<()> {
     transaction
         .execute_batch(SCHEMA_V2)
         .context("create the pending incident schema")?;
+    transaction
+        .execute_batch(SCHEMA_V3)
+        .context("create the off episode schema")?;
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction
         .commit()
@@ -299,7 +343,7 @@ fn pending_table(conn: &Connection) -> Result<PendingTable> {
         None => Ok(PendingTable::Missing),
         Some("table") => {
             if columns_match(conn, "pending_incidents", &PENDING_COLUMNS)?
-                && has_the_pending_unique_key(conn)?
+                && has_unique_key(conn, "pending_incidents", &["at_unix", "card_id", "kind"])?
             {
                 Ok(PendingTable::V2)
             } else {
@@ -310,17 +354,48 @@ fn pending_table(conn: &Connection) -> Result<PendingTable> {
     }
 }
 
-/// `save_pending` upserts on `(card_id, at_unix, kind)`. SQLite accepts that
-/// conflict target only through a non-partial unique index over exactly those
-/// columns; it does not care about their order.
-fn has_the_pending_unique_key(conn: &Connection) -> Result<bool> {
-    let mut statement = conn.prepare(
-        "SELECT name FROM pragma_index_list('pending_incidents')
-         WHERE \"unique\" = 1 AND partial = 0",
-    )?;
+fn off_episode_table(conn: &Connection) -> Result<OffEpisodeTable> {
+    let object_type: Option<String> = conn
+        .query_row(
+            "SELECT type FROM sqlite_master WHERE name = 'off_episodes' COLLATE NOCASE",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    match object_type.as_deref() {
+        None => Ok(OffEpisodeTable::Missing),
+        Some("table") => {
+            if columns_match(conn, "off_episodes", &OFF_EPISODE_COLUMNS)?
+                && has_unique_key(conn, "off_episodes", &["card_id"])?
+            {
+                Ok(OffEpisodeTable::V3)
+            } else {
+                Ok(OffEpisodeTable::WrongShape)
+            }
+        }
+        Some(other) => bail!("the database has a {other} named off_episodes, not a table"),
+    }
+}
+
+/// `save_pending` and the off episode upsert use a unique conflict target.
+/// SQLite accepts that target only through a non-partial unique index over
+/// exactly those columns; it does not care about their order. `table` is one
+/// of the constants above, never user input.
+fn has_unique_key(conn: &Connection, table: &str, expected: &[&str]) -> Result<bool> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT name FROM pragma_index_list('{table}')
+         WHERE \"unique\" = 1 AND partial = 0"
+    ))?;
     let indexes = statement
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut expected: Vec<String> = expected
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    expected.sort();
 
     for index in indexes {
         let mut statement =
@@ -337,7 +412,7 @@ fn has_the_pending_unique_key(conn: &Connection) -> Result<bool> {
             .map(|name| name.to_ascii_lowercase())
             .collect();
         names.sort();
-        if names == ["at_unix", "card_id", "kind"] {
+        if names == expected {
             return Ok(true);
         }
     }
@@ -427,6 +502,13 @@ fn quarantine_pending(conn: &Connection) -> Result<String> {
     rename_table(conn, "pending_incidents")
 }
 
+/// Move the wrong-shape `off_episodes` table to a free `off_episodes_legacy*`
+/// name. Its unique index is an autoindex, and SQLite renames it with the
+/// table, so the new table gets a free name of its own.
+fn quarantine_off_episodes(conn: &Connection) -> Result<String> {
+    rename_table(conn, "off_episodes")
+}
+
 fn rename_table(conn: &Connection, table: &str) -> Result<String> {
     let legacy = next_legacy_name(conn, table)?;
     conn.execute_batch(&format!("ALTER TABLE \"{table}\" RENAME TO \"{legacy}\""))
@@ -453,6 +535,37 @@ fn next_legacy_name(conn: &Connection, table: &str) -> Result<String> {
     bail!("no free name for the old {table} table")
 }
 
+/// Insert one incident row on any connection or transaction.
+fn insert_incident(conn: &Connection, incident: &Incident) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO incidents
+             (at_unix, kind, device, profile_before, profile_after, codec, detail, journal)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            incident.at_unix,
+            incident.kind,
+            incident.device,
+            incident.profile_before,
+            incident.profile_after,
+            incident.codec,
+            incident.detail,
+            incident.journal,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Open or replace the marker for a card's off episode.
+fn upsert_off_episode(conn: &Connection, card_id: u64, row_id: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO off_episodes (card_id, row_id)
+         VALUES (?1, ?2)
+         ON CONFLICT(card_id) DO UPDATE SET row_id = excluded.row_id",
+        params![card_id as i64, row_id],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub fn open_default() -> Result<Self> {
         Self::open(&paths::db_path()?)
@@ -475,22 +588,7 @@ impl Store {
 
     /// Record one incident. The watcher is the only producer.
     pub fn insert(&self, incident: &Incident) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO incidents
-                 (at_unix, kind, device, profile_before, profile_after, codec, detail, journal)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                incident.at_unix,
-                incident.kind,
-                incident.device,
-                incident.profile_before,
-                incident.profile_after,
-                incident.codec,
-                incident.detail,
-                incident.journal,
-            ],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        insert_incident(&self.conn, incident)
     }
 
     /// Persist a pending episode before its source line advances the journal
@@ -551,25 +649,45 @@ impl Store {
     /// never neither.
     pub fn promote_pending(&self, id: i64, incident: &Incident) -> Result<i64> {
         let transaction = self.conn.unchecked_transaction()?;
-        transaction.execute(
-            "INSERT INTO incidents
-                 (at_unix, kind, device, profile_before, profile_after, codec, detail, journal)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                incident.at_unix,
-                incident.kind,
-                incident.device,
-                incident.profile_before,
-                incident.profile_after,
-                incident.codec,
-                incident.detail,
-                incident.journal,
-            ],
-        )?;
-        let incident_id = transaction.last_insert_rowid();
+        let incident_id = insert_incident(&transaction, incident)?;
         transaction.execute("DELETE FROM pending_incidents WHERE id = ?1", [id])?;
         transaction.commit()?;
         Ok(incident_id)
+    }
+
+    /// Move an off episode into the incident log and open its marker in one
+    /// transaction. A crash then leaves either a pending row, or an incident
+    /// row with a marker, never an off row that the next watcher cannot see.
+    pub fn promote_off_pending(&self, id: i64, card_id: u64, incident: &Incident) -> Result<i64> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let incident_id = insert_incident(&transaction, incident)?;
+        transaction.execute("DELETE FROM pending_incidents WHERE id = ?1", [id])?;
+        upsert_off_episode(&transaction, card_id, incident_id)?;
+        transaction.commit()?;
+        Ok(incident_id)
+    }
+
+    /// A return or a disconnect ends the card's off episode.
+    pub fn drop_off_episode(&self, card_id: u64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM off_episodes WHERE card_id = ?1",
+            params![card_id as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The off episodes whose card has not returned.
+    pub fn load_off_episodes(&self) -> Result<Vec<OffEpisodeRow>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT card_id, row_id FROM off_episodes ORDER BY card_id")?;
+        let rows = statement.query_map([], |row| {
+            Ok(OffEpisodeRow {
+                card_id: row.get::<_, i64>(0)? as u64,
+                row_id: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Pending episodes left by a previous watcher.
@@ -874,22 +992,94 @@ mod tests {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(SCHEMA_V1).unwrap();
             conn.pragma_update(None, "user_version", 1).unwrap();
-            conn.execute(
-                "INSERT INTO incidents (at_unix, kind) VALUES (1, 'transport-failure')",
-                [],
-            )
-            .unwrap();
+            // The live database has 16 rows. Keep the same count here, so the
+            // migration is tested at the size it will meet.
+            for at in 1..=16 {
+                conn.execute(
+                    "INSERT INTO incidents (at_unix, kind) VALUES (?1, 'transport-failure')",
+                    params![at],
+                )
+                .unwrap();
+            }
         }
 
         let store = Store::open(&path).expect("upgrade the store");
-        assert_eq!(store.summary().unwrap().total, 1);
+        assert_eq!(store.summary().unwrap().total, 16);
         assert!(store.load_pending().unwrap().is_empty());
+        assert!(store.load_off_episodes().unwrap().is_empty());
 
         let conn = Connection::open(&path).unwrap();
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn an_open_off_episode_survives_a_reopen() {
+        let (dir, store) = store();
+        let mut incident = sample(1_700_000_000, kind::PROFILE_CHANGE);
+        incident.profile_after = Some("off".to_owned());
+        let pending_id = store
+            .save_pending(98, 1_700_000_002, false, &incident)
+            .unwrap();
+
+        let row_id = store
+            .promote_off_pending(pending_id, 98, &incident)
+            .unwrap();
+        assert!(store.load_pending().unwrap().is_empty());
+        assert_eq!(
+            store.load_off_episodes().unwrap(),
+            vec![OffEpisodeRow {
+                card_id: 98,
+                row_id
+            }]
+        );
+        drop(store);
+
+        let reopened = Store::open(&dir.path().join("incidents.db")).unwrap();
+        assert_eq!(
+            reopened.load_off_episodes().unwrap(),
+            vec![OffEpisodeRow {
+                card_id: 98,
+                row_id
+            }]
+        );
+
+        reopened.drop_off_episode(98).unwrap();
+        assert!(reopened.load_off_episodes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_wrong_shape_off_episode_table_is_moved_aside() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("incidents.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE off_episodes (id INTEGER PRIMARY KEY);
+             INSERT INTO off_episodes (id) VALUES (7);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).expect("repair the off episode table");
+        assert!(store.load_off_episodes().unwrap().is_empty());
+        let id = store
+            .insert(&sample(1_700_000_000, kind::TRANSPORT_FAILURE))
+            .unwrap();
+        assert!(id > 0);
+        drop(store);
+
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let legacy: i64 = conn
+            .query_row("SELECT id FROM off_episodes_legacy", [], |row| row.get(0))
+            .expect("the old rows are still there");
+        assert_eq!(legacy, 7);
     }
 
     #[test]

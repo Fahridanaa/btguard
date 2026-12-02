@@ -955,8 +955,9 @@ impl<'a> Observer<'a> {
         }
     }
 
-    /// Reload the pending episodes that a previous watcher saved before its
-    /// journal cursor advanced.
+    /// Reload the episodes that a previous watcher saved before its journal
+    /// cursor advanced: a pending episode, and an off row whose card has not
+    /// returned. A restored off row must block a second one at the baseline.
     pub fn restore_pending(&mut self) -> Result<()> {
         for row in self.store.load_pending()? {
             self.restored.insert(row.card_id);
@@ -968,6 +969,10 @@ impl<'a> Observer<'a> {
                 incident: row.incident,
                 from_journal: row.from_journal,
             });
+        }
+        for row in self.store.load_off_episodes()? {
+            self.restored.insert(row.card_id);
+            self.off_rows.insert(row.card_id, row.row_id);
         }
         Ok(())
     }
@@ -990,6 +995,24 @@ impl<'a> Observer<'a> {
             }
         }
         self.pending = keep;
+
+        // A written off row has no pending episode left to settle. Its marker
+        // stays open only while the card is still off.
+        let ended: Vec<u64> = self
+            .off_rows
+            .keys()
+            .copied()
+            .filter(|card_id| {
+                self.cards
+                    .get(card_id)
+                    .and_then(|card| card.profile.as_deref())
+                    != Some("off")
+            })
+            .collect();
+        for card_id in ended {
+            self.store.drop_off_episode(card_id)?;
+            self.off_rows.remove(&card_id);
+        }
         Ok(())
     }
 
@@ -1041,10 +1064,11 @@ impl<'a> Observer<'a> {
             self.start_off_pending(&card, at_unix)?;
         }
         for id in off_ended {
-            // A return to audio cancels the off episode, not a pending row
+            // A return to audio ends the off episode, not a pending row
             // that a journal line already proved.
             self.off_rows.remove(&id);
             self.cancel_off_pending(id, at_unix)?;
+            self.store.drop_off_episode(id)?;
         }
 
         let after = self.card_states();
@@ -1164,9 +1188,27 @@ impl<'a> Observer<'a> {
                 // same second does not replace the trigger line.
                 let current = self.context(pending.incident.at_unix);
                 pending.incident.journal = merge_journal(pending.incident.journal.take(), current);
-                let id = self
-                    .store
-                    .promote_pending(pending.store_id, &pending.incident)?;
+                // A journal-proven transport row folded into an off episode
+                // can outlive the card's return. Only an episode whose card is
+                // still off is open: a marker for a returned card would
+                // suppress balance rows until the watcher restarts.
+                let open_off = pending.is_off()
+                    && self
+                        .cards
+                        .get(&pending.card_id)
+                        .and_then(|card| card.profile.as_deref())
+                        == Some("off");
+                let id = if open_off {
+                    // The off row and its open marker must commit together.
+                    self.store.promote_off_pending(
+                        pending.store_id,
+                        pending.card_id,
+                        &pending.incident,
+                    )?
+                } else {
+                    self.store
+                        .promote_pending(pending.store_id, &pending.incident)?
+                };
                 self.recent.push(RecentRow {
                     at_unix: pending.incident.at_unix,
                     id,
@@ -1180,7 +1222,7 @@ impl<'a> Observer<'a> {
                         id,
                     });
                 }
-                if pending.is_off() {
+                if open_off {
                     self.off_rows.insert(pending.card_id, id);
                 }
                 eprintln!(
@@ -1325,9 +1367,12 @@ impl<'a> Observer<'a> {
             if disconnected {
                 // A normal disconnect is not an incident. It cancels a
                 // teardown episode, but a journal line already proved a
-                // deviation, and the model keeps that pending record.
+                // deviation, and the model keeps that pending record. It also
+                // ends an open off episode: the card is gone, so a reconnect
+                // starts a new one.
                 self.off_rows.remove(id);
                 self.cancel_teardown_pending(*id, at_unix)?;
+                self.store.drop_off_episode(*id)?;
                 self.disconnects.push((*id, at_unix));
                 eprintln!("btguard watch: disconnected {}", old.name);
                 continue;
@@ -2478,6 +2523,51 @@ mod tests {
     }
 
     #[test]
+    fn a_folded_off_row_after_the_return_is_not_open() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_STREAMS, T);
+        let objects = dump(WITH_STREAMS);
+
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 5))
+            .unwrap();
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 6, false).unwrap();
+        // The card returns before the window closes. The journal-proven
+        // transport row survives, but the off episode does not.
+        observer
+            .on_monitor(&[object(&objects, 98)], T + 7, false)
+            .unwrap();
+        observer.flush_pending(T + 8).unwrap();
+
+        assert_eq!(
+            count(&recorded(&store), kind::TRANSPORT_FAILURE),
+            1,
+            "the journal-proven row survives the return"
+        );
+        assert!(
+            store.load_off_episodes().unwrap().is_empty(),
+            "a returned card must not leave an open off episode"
+        );
+
+        // The balance rule suppresses a drift while the card is off, not after
+        // it returned.
+        let mut meiro = object(&objects, 74);
+        set(
+            &mut meiro,
+            "/info/params/Props/0/channelVolumes",
+            json!([1.0, 1.0]),
+        );
+        observer.on_monitor(&[meiro], T + 9, false).unwrap();
+        assert_eq!(
+            count(&recorded(&store), kind::BALANCE_DRIFT),
+            1,
+            "a returned card is no longer in an off episode"
+        );
+    }
+
+    #[test]
     fn a_full_snapshot_with_a_pending_transport_is_one_row() {
         let (_dir, store) = store();
         let mut observer = baseline(&store, WITH_EARBUDS, T);
@@ -3242,6 +3332,63 @@ mod tests {
             "a return during downtime must not leave an off row"
         );
         assert!(store.load_pending().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_written_off_episode_survives_a_restart() {
+        let (_dir, store) = store();
+        let objects = dump(WITH_STREAMS);
+
+        let mut off = object(&objects, 98);
+        set(&mut off, "/info/params/Profile/0/name", json!("off"));
+        let mut first = baseline(&store, WITH_STREAMS, T);
+        first.on_monitor(&[off.clone()], T + 5, false).unwrap();
+        first.flush_pending(T + 7).unwrap();
+        let rows = recorded(&store);
+        assert_eq!(rows.len(), 1, "the off row is written: {rows:#?}");
+        drop(first);
+
+        // The restart's first snapshot is the whole graph with the card still
+        // off. It must adopt the open episode, not start a second one.
+        let mut full = dump(WITH_STREAMS);
+        set(
+            full.iter_mut()
+                .find(|object| object.get("id").and_then(Value::as_u64) == Some(98))
+                .expect("card 98"),
+            "/info/params/Profile/0/name",
+            json!("off"),
+        );
+        let mut restarted = Observer::new(&store);
+        restarted.restore_pending().unwrap();
+        restarted.on_monitor(&full, T + 8, true).unwrap();
+
+        // A transport line after the restart joins the restored off row.
+        restarted
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 9))
+            .unwrap();
+
+        // The off episode still suppresses a balance drift, as it does in one
+        // process.
+        let mut meiro = object(&objects, 74);
+        set(
+            &mut meiro,
+            "/info/params/Props/0/channelVolumes",
+            json!([1.0, 1.0]),
+        );
+        restarted.on_monitor(&[meiro], T + 9, false).unwrap();
+        restarted.flush_pending(T + 12).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(rows.len(), 1, "rows after the restart: {rows:#?}");
+        assert_eq!(rows[0].profile_after.as_deref(), Some("off"));
+        assert!(
+            rows[0]
+                .journal
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Failure in Bluetooth audio transport"),
+            "the late transport line joined another row: {rows:#?}"
+        );
     }
 
     #[test]

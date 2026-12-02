@@ -143,9 +143,11 @@ row is written.
 
 **Off while connected.** A connected card on `off` is silent. The watcher holds
 the transition for the teardown window. If the card disconnects or returns to
-an audio profile, no row; if it stays off, one `profile-change` row. The first
-array of a watcher start is the baseline; a full array after a restart is
-reconciled against the old graph, so the restart itself does not invent rows.
+an audio profile, no row; if it stays off, one `profile-change` row. The open
+episode is saved with the row, so a watcher restart while the card is still off
+does not write a second one. The first array of a watcher start is the
+baseline; a full array after a restart is reconciled against the old graph, so
+the restart itself does not invent rows.
 
 **Restarts.** If `pw-dump` or `journalctl` stops, the watcher kills the old
 child and starts it again. A child that lives 2 s or less is retried after 1, 2,
@@ -155,8 +157,9 @@ from `$XDG_STATE_HOME/bt-audio-guard/journal.cursor`. The cursor is dropped and
 the watcher starts at the live tail only when `journalctl` reports that it
 cannot seek to the cursor; a transient failure keeps it. A pending episode is
 saved in the store before the cursor advances, so a watcher crash or restart
-inside the teardown window still writes its row. A lock file stops a second
-`btguard watch` from double-recording.
+inside the teardown window still writes its row. A written off row is kept open
+until the card returns, so a restart while the card is off does not repeat it. A
+lock file stops a second `btguard watch` from double-recording.
 
 **Balance has a limit.** A stream that arrives flat and never receives the
 correction is not a row. That condition needs a timer, and this observer does
@@ -184,8 +187,9 @@ the card stays connected records one row; see
 
 ## The incident table
 
-`src/store.rs` owns the schema. Version 2 keeps two tables: `incidents` for
-the rows, and `pending_incidents` for episodes inside their window. The
+`src/store.rs` owns the schema. Version 3 keeps three tables: `incidents` for
+the rows, `pending_incidents` for episodes inside their window, and
+`off_episodes` for a written off row whose card has not returned. The
 `incidents` table is:
 
 | Column | Meaning |
@@ -204,7 +208,8 @@ A normal disconnect is not a kind and not a row. It is a transition.
 The database is `$XDG_STATE_HOME/bt-audio-guard/incidents.db`, or
 `~/.local/state/bt-audio-guard/incidents.db`. It uses WAL mode. The
 `pending_incidents` table holds an episode until its window closes; the
-`incidents` table holds only rows that survived the window. The watcher keeps
+`incidents` table holds only rows that survived the window; the `off_episodes`
+table holds a written off row until the card returns. The watcher keeps
 `journal.cursor` and `watch.lock` beside the database.
 
 ## Field notes
