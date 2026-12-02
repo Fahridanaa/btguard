@@ -1225,10 +1225,18 @@ impl<'a> Observer<'a> {
                         .and_then(|card| card.profile.as_deref())
                         == Some("off");
                 let id = if open_off {
+                    // The marker keeps the off transition. A folded transport
+                    // row carries an earlier time, which must not widen the
+                    // episode across a restart.
+                    let start_unix = self
+                        .off_episodes
+                        .get(&pending.card_id)
+                        .map_or(pending.incident.at_unix, |episode| episode.start_unix);
                     // The off row and its open marker must commit together.
                     self.store.promote_off_pending(
                         pending.store_id,
                         pending.card_id,
+                        start_unix,
                         &pending.incident,
                     )?
                 } else {
@@ -3674,6 +3682,89 @@ mod tests {
                 .unwrap_or_default()
                 .contains("Failure in Bluetooth audio transport"),
             "the late transport line joined another row: {rows:#?}"
+        );
+    }
+
+    #[test]
+    fn a_late_transport_line_before_a_folded_off_after_a_restart_is_a_row() {
+        let (dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 5))
+            .unwrap();
+        // The off transition at T+6 folds into the transport row at T+5, so
+        // the row's time is not the off episode's start.
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 6, false).unwrap();
+        observer.flush_pending(T + 7).unwrap();
+        assert_eq!(recorded(&store).len(), 1, "the folded row is written");
+        drop(observer);
+        drop(store);
+        let store = Store::open(&dir.path().join("incidents.db")).expect("reopen the store");
+
+        let mut restarted = Observer::new(&store);
+        restarted.restore_pending().unwrap();
+        // The first snapshot still shows the card off, so its episode is open.
+        let mut off = object(&objects, 98);
+        set(&mut off, "/info/params/Profile/0/name", json!("off"));
+        restarted.on_monitor(&[off], T + 8, true).unwrap();
+        // The line is before the off transition, so it is not part of the
+        // episode, even after the restart.
+        restarted
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 5))
+            .unwrap();
+        restarted.flush_pending(T + 8).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(
+            count(&rows, kind::TRANSPORT_FAILURE),
+            2,
+            "the line before the off is its own incident: {rows:#?}"
+        );
+    }
+
+    #[test]
+    fn a_late_transport_line_at_a_folded_off_start_after_a_restart_joins_it() {
+        let (dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 5))
+            .unwrap();
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 6, false).unwrap();
+        observer.flush_pending(T + 7).unwrap();
+        drop(observer);
+        drop(store);
+        let store = Store::open(&dir.path().join("incidents.db")).expect("reopen the store");
+
+        let mut restarted = Observer::new(&store);
+        restarted.restore_pending().unwrap();
+        let mut off = object(&objects, 98);
+        set(&mut off, "/info/params/Profile/0/name", json!("off"));
+        restarted.on_monitor(&[off], T + 8, true).unwrap();
+        // The episode starts at the off transition, so this second is inside.
+        restarted
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 6))
+            .unwrap();
+        restarted.flush_pending(T + 8).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(rows.len(), 1, "rows: {rows:#?}");
+        assert_eq!(
+            rows[0]
+                .journal
+                .as_deref()
+                .unwrap_or_default()
+                .matches("Failure in Bluetooth audio transport")
+                .count(),
+            2,
+            "the line at the off transition did not join the row: {rows:#?}"
         );
     }
 
