@@ -41,8 +41,10 @@ const PENDING_SECONDS: i64 = WINDOW_SECONDS;
 /// deviation, so it writes no row.
 const TARGET_PROFILE: &str = "a2dp-sink-sbc";
 const TARGET_CODEC: &str = "sbc";
-/// A profile selection can arrive as a profile change and a codec change, in
-/// either order. Fold the two within the same window a pending episode waits.
+/// Fold an event into a recent episode or row within the same window a
+/// pending episode waits: a profile selection can arrive as a profile change
+/// and a codec change in either order, and an off can follow the transport
+/// that caused it.
 const FOLD_SECONDS: i64 = WINDOW_SECONDS;
 /// A stream that is at least this far below the right channel is corrected.
 const CORRECTED_DB: f64 = -6.0;
@@ -1632,11 +1634,9 @@ impl<'a> Observer<'a> {
             return Ok(());
         }
 
-        if let Some(pending) = self
-            .pending
-            .iter_mut()
-            .find(|pending| pending.card_id == card_id && (pending.at_unix - at_unix).abs() <= 1)
-        {
+        if let Some(pending) = self.pending.iter_mut().find(|pending| {
+            pending.card_id == card_id && (pending.at_unix - at_unix).abs() <= FOLD_SECONDS
+        }) {
             pending.incident.codec = Some(codec.to_owned());
             pending.store_id = self.store.save_pending(
                 pending.card_id,
@@ -1809,11 +1809,9 @@ impl<'a> Observer<'a> {
                 levels,
             },
         );
-        if let Some(pending) = self
-            .pending
-            .iter_mut()
-            .find(|pending| pending.card_id == card.id && (pending.at_unix - at_unix).abs() <= 1)
-        {
+        if let Some(pending) = self.pending.iter_mut().find(|pending| {
+            pending.card_id == card.id && (pending.at_unix - at_unix).abs() <= FOLD_SECONDS
+        }) {
             pending.incident.profile_after = Some("off".to_owned());
             pending.incident.codec = self.last_codecs.get(&card.id).cloned();
             pending.incident.detail =
@@ -3073,6 +3071,62 @@ mod tests {
     }
 
     #[test]
+    fn an_off_two_seconds_after_a_transport_is_one_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 5))
+            .unwrap();
+
+        // The off arrives at the pending deadline, two seconds after the
+        // transport line. The shared window must still fold it into that row.
+        let mut card = object(&objects, 98);
+        set(&mut card, "/info/params/Profile/0/name", json!("off"));
+        observer.on_monitor(&[card], T + 7, false).unwrap();
+        observer.flush_pending(T + 9).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(
+            rows.len(),
+            1,
+            "one shared two-second window; rows: {rows:#?}"
+        );
+        let row = only(&rows, kind::TRANSPORT_FAILURE);
+        assert_eq!(row.at_unix, T + 5);
+        assert_eq!(row.profile_after.as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn a_codec_change_two_seconds_after_a_transport_is_one_row() {
+        let (_dir, store) = store();
+        let mut observer = baseline(&store, WITH_EARBUDS, T);
+        let objects = dump(WITH_EARBUDS);
+
+        observer
+            .on_journal(journal_at("Failure in Bluetooth audio transport", T + 5))
+            .unwrap();
+
+        // The codec settles at the pending deadline. It belongs to the same
+        // transport episode, not to a second row.
+        let mut sink = object(&objects, 94);
+        set(&mut sink, "/info/props/api.bluez5.codec", json!("aac"));
+        observer.on_monitor(&[sink], T + 7, false).unwrap();
+        observer.flush_pending(T + 9).unwrap();
+
+        let rows = recorded(&store);
+        assert_eq!(
+            rows.len(),
+            1,
+            "one shared two-second window; rows: {rows:#?}"
+        );
+        let row = only(&rows, kind::TRANSPORT_FAILURE);
+        assert_eq!(row.at_unix, T + 5);
+        assert_eq!(row.codec.as_deref(), Some("aac"));
+    }
+
+    #[test]
     fn one_aac_selection_in_two_arrays_is_one_row() {
         let (_dir, store) = store();
         let mut observer = baseline(&store, WITH_EARBUDS, T);
@@ -3545,7 +3599,8 @@ mod tests {
         assert!(recorded(&store).is_empty(), "the off row is pending");
 
         // At the deadline the line is two seconds from the pending start, so
-        // the one-second context window does not cover it.
+        // it is outside the context window. The card is off, so the line still
+        // joins the off episode as its evidence.
         observer
             .on_journal(journal_at(
                 "SCO packet for unknown connection handle",
