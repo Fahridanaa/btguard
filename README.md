@@ -143,12 +143,14 @@ the row is written.
 
 **Off while connected.** A connected card on `off` is silent. The watcher holds
 the transition for the teardown window. If the card disconnects or returns to
-an audio profile, no row; if it stays off, one `profile-change` row. The open
-episode is saved with the row, and so are the stream levels from before the off,
-so a watcher restart while the card is still off neither writes a second row
-nor forgets the balance baseline. The first array of a watcher start is the
-baseline; a full array after a restart is reconciled against the old graph, so
-the restart itself does not invent rows.
+an audio profile, no row; if it stays off, one `profile-change` row. The stream
+levels from before the off are saved as soon as the off starts, and the open
+episode is saved with its row. A watcher restart while the card is still off,
+inside the pending window or after the row, neither writes a second row nor
+forgets the balance baseline. If the card returned during the downtime, the
+first snapshot compares the saved level with the current one. The first array
+of a watcher start is the baseline; a full array after a restart is reconciled
+against the old graph, so the restart itself does not invent rows.
 
 **Restarts.** If `pw-dump` or `journalctl` stops, the watcher kills the old
 child and starts it again. A child that lives 2 s or less is retried after 1, 2,
@@ -165,7 +167,11 @@ lock file stops a second `btguard watch` from double-recording.
 **Balance has a limit.** A stream that arrives flat and never receives the
 correction is not a row. That condition needs a timer, and this observer does
 not infer incidents from timers. A partial loss of an existing correction is a
-row.
+row. If an open off episode has no saved levels, or its levels cannot be read,
+the watcher logs that the saved baseline is missing and uses the first snapshot.
+A loss that already happened before that snapshot makes no balance row: there
+is no earlier level to compare, and an off state alone is not evidence that a
+correction was lost.
 
 The watcher only reads. It does not change the card profile, the volumes, the
 WirePlumber files or `earbud-balance`.
@@ -214,8 +220,9 @@ The database is `$XDG_STATE_HOME/bt-audio-guard/incidents.db`, or
 `pending_incidents` table holds an episode until its window closes; the
 `incidents` table holds only rows that survived the window; the `off_episodes`
 table holds a written off row until the card returns, and
-`off_episode_levels` holds its balance baseline for the same time. The watcher
-keeps `journal.cursor` and `watch.lock` beside the database.
+`off_episode_levels` holds the balance baseline from the off start until the
+card returns. The watcher keeps `journal.cursor` and `watch.lock` beside the
+database.
 
 ## Field notes
 

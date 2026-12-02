@@ -798,6 +798,34 @@ impl Store {
         Ok(incident_id)
     }
 
+    /// Save the pre-off levels as soon as an off episode starts. The row and
+    /// marker come later; a restart inside the pending window still needs
+    /// these levels.
+    pub fn save_off_levels(&self, card_id: u64, levels: Option<&str>) -> Result<()> {
+        upsert_off_levels(&self.conn, card_id, levels)
+    }
+
+    /// Drop levels that no pending episode or marker needs.
+    pub fn drop_off_levels(&self, card_id: u64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM off_episode_levels WHERE card_id = ?1",
+            params![card_id as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The levels saved for a card, including a pending off that has no marker.
+    pub fn load_off_levels(&self, card_id: u64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT levels FROM off_episode_levels WHERE card_id = ?1",
+                params![card_id as i64],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// A return or a disconnect ends the card's off episode, and its saved
     /// levels are no longer a target.
     pub fn drop_off_episode(&self, card_id: u64) -> Result<()> {
@@ -1200,6 +1228,20 @@ mod tests {
 
         reopened.drop_off_episode(98).unwrap();
         assert!(reopened.load_off_episodes().unwrap().is_empty());
+        assert_eq!(reopened.load_off_levels(98).unwrap(), None);
+    }
+
+    #[test]
+    fn off_levels_can_be_saved_before_the_marker() {
+        let (_dir, store) = store();
+        let levels = r#"[{"node":74,"volumes":[1.0,1.0],"map":["FL","FR"]}]"#;
+
+        assert_eq!(store.load_off_levels(98).unwrap(), None);
+        store.save_off_levels(98, Some(levels)).unwrap();
+        assert_eq!(store.load_off_levels(98).unwrap().as_deref(), Some(levels));
+
+        store.drop_off_levels(98).unwrap();
+        assert_eq!(store.load_off_levels(98).unwrap(), None);
     }
 
     #[test]
